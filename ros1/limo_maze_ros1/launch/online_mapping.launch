@@ -1,0 +1,53 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- Start the vehicle drivers separately. Expected frames: map, odom, base_link. -->
+  <arg name="scan_topic" default="/scan"/>
+  <arg name="start_odom_ekf" default="false"/>
+  <arg name="enable_navigation" default="false"/>
+
+  <!-- Enable only when the base publishes /odom and /imu but no odom -> base_link TF. -->
+  <node if="$(arg start_odom_ekf)" pkg="robot_pose_ekf" type="robot_pose_ekf" name="robot_pose_ekf">
+    <param name="output_frame" value="odom"/>
+    <param name="base_footprint_frame" value="base_link"/>
+    <param name="vo_used" value="false"/>
+    <remap from="imu_data" to="/imu"/>
+  </node>
+
+  <node pkg="gmapping" type="slam_gmapping" name="slam_gmapping" output="screen">
+    <remap from="scan" to="$(arg scan_topic)"/>
+    <param name="map_frame" value="map"/>
+    <param name="odom_frame" value="odom"/>
+    <param name="base_frame" value="base_link"/>
+    <param name="delta" value="0.05"/>
+    <param name="temporalUpdate" value="3.0"/>
+    <param name="map_update_interval" value="5.0"/>
+  </node>
+
+  <node if="$(arg enable_navigation)" pkg="move_base" type="move_base" name="move_base" output="screen" clear_params="true">
+    <rosparam file="$(find limo_bringup)/param/diff/costmap_common_params.yaml" ns="global_costmap"/>
+    <rosparam file="$(find limo_bringup)/param/diff/costmap_common_params.yaml" ns="local_costmap"/>
+    <rosparam file="$(find limo_bringup)/param/diff/global_costmap_params.yaml"/>
+    <rosparam file="$(find limo_bringup)/param/diff/local_costmap_params.yaml"/>
+    <rosparam file="$(find limo_bringup)/param/diff/planner.yaml"/>
+    <param name="base_global_planner" value="global_planner/GlobalPlanner"/>
+    <param name="base_local_planner" value="base_local_planner/TrajectoryPlannerROS"/>
+    <param name="planner_frequency" value="1.0"/>
+    <param name="controller_frequency" value="5.0"/>
+
+    <!-- GMapping republishes the whole grid. Keep tracking it as the map grows. -->
+    <param name="global_costmap/static_layer/map_topic" value="/map"/>
+    <param name="global_costmap/static_layer/first_map_only" value="false"/>
+    <param name="global_costmap/static_layer/subscribe_to_updates" value="false"/>
+    <param name="global_costmap/track_unknown_space" value="true"/>
+    <param name="GlobalPlanner/allow_unknown" value="false"/>
+    <param name="global_costmap/obstacle_layer/laser_scan_sensor/topic" value="$(arg scan_topic)"/>
+
+    <!-- Use odometry and current obstacles for the rolling local window. -->
+    <param name="local_costmap/global_frame" value="odom"/>
+    <param name="local_costmap/obstacle_layer/laser_scan_sensor/topic" value="$(arg scan_topic)"/>
+    <rosparam param="local_costmap/plugins">
+      - {name: obstacle_layer, type: "costmap_2d::ObstacleLayer"}
+      - {name: inflation_layer, type: "costmap_2d::InflationLayer"}
+    </rosparam>
+  </node>
+</launch>
