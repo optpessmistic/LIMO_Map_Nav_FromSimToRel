@@ -6,7 +6,7 @@
 
 **仿真**使用 WSL Ubuntu 24.04、ROS 2 Jazzy、SLAM Toolbox、Nav2 和 Gazebo Harmonic。
 
-**实车**据报使用 Ubuntu 17.04，ROS 发行版、驱动及相机型号待上车核实。仓库提供独立的 ROS 1 环境采集脚本和 catkin 在线建图启动包，可按需启用差速 `move_base` 导航。实车自主探索、识别与标注任务尚待适配和验证。[实机检查与 ROS 1 接入步骤](docs/hardware-inventory.md)
+**实车环境已确认**为 Ubuntu 18.04.6 aarch64、ROS 1 Melodic、Python 2.7.17。独立的 catkin 包提供 GMapping 建图、move_base 前沿探索、可替换的 RGB-D 红色替身检测及地图标注。首次接车使用静止建图模式，确认在线传感器和 TF 后再启用自主模式。实车迷宫运行与标注精度待验。[实机检查与 ROS 1 接入步骤](docs/hardware-inventory.md)
 
 **2026-11-10：新增更复杂的迷宫场景。** 保持 0.8 米通道，加入回路、岔路和死胡同，提供独立任务/留存预算与[五终端试跑步骤](docs/complex-maze-trial.md)。场景及配置验证与完整自主仿真验收分开记录，机器人不预读场景地图或目标真值。
 

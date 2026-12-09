@@ -8,7 +8,7 @@ LIMO 的底盘驱动、激光建图、定位导航、Gazebo 模型均已有实�
 
 开发机使用 WSL Ubuntu 24.04.4 LTS、ROS 2 Jazzy 和 Gazebo Harmonic。仿真以 SLAM Toolbox 建图、Nav2 导航，由任务管理器选择探索前沿并记录目标。当前任务在完整探索可达区域、保存地图和已确认标注后停车，返航可选。Humble / Classic 示例供模型及算法配置参考。
 
-2026-12-09 更新：用户反馈车载系统可能为 Ubuntu 17.04。ROS 1 Lunar 曾支持该系统；实际发行版、底盘驱动、雷达及相机均需从车载环境核实。若确认 ROS 1，实车优先复用下述松灵驱动、GMapping 和 move_base。项目的 catkin 启动包和当前验证范围见[实机接入步骤](hardware-inventory.md)。[ROS 官方平台表](https://github.com/ros-infrastructure/rep/blob/master/rep-0003.rst#lunar-loggerhead-may-2017---may-2019)
+车上采集结果已确认 Ubuntu 18.04.6、aarch64 和 ROS 1 Melodic。GMapping 1.4.1、move_base 1.16.7、robot_pose_ekf 1.14.5 已安装。雷达和相机的话题、机械模式和里程计 TF 来源需现场检查。独立 catkin 包提供 Python 2.7 任务节点与项目自带的差速导航参数。[实机接入步骤](hardware-inventory.md)
 
 初版建议采用四轮差速模式，利用原地转向简化迷宫探索。阿克曼模式需要足够的转弯空间和相容的规划控制配置。这是工程建议，实际可行性仍需按走廊宽度、车身 footprint、定位误差和地面条件验证。
 

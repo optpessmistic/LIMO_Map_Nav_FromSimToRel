@@ -67,6 +67,21 @@ case "${ROS_VERSION:-}" in
     ''|1) ;;  # Some older ROS 1 setups leave ROS_VERSION unset.
     *) printf '%s\n' 'Skipped: selected shell does not use ROS 1.'; exit 1 ;;
 esac
+if command -v rospack >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+    printf '%s\n' 'Packages visible in the sourced ROS 1 workspace (including overlays):'
+    # Query once, since the first rospack crawl can be slow on the car.
+    if visible_packages=$(timeout -k 1s 8s rospack list-names 2>/dev/null); then
+        for package in limo_base limo_bringup gmapping robot_pose_ekf move_base move_base_msgs tf navfn global_planner base_local_planner message_filters; do
+            if printf '%s\n' "$visible_packages" | grep -Fxq "$package"; then
+                printf '  %s: available\n' "$package"
+            else
+                printf '  %s: not visible\n' "$package"
+            fi
+        done
+    else
+        printf '%s\n' 'Package lookup unavailable in this shell.'
+    fi
+fi
 for program in timeout rosnode rostopic; do
     if ! command -v "$program" >/dev/null 2>&1; then
         printf 'Graph query unavailable: %s missing from PATH.\n' "$program"

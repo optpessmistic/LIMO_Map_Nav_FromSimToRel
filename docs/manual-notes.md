@@ -1,6 +1,6 @@
 # 用户手册核对
 
-以下页码对应用户提供的 106 页 LIMO 产品用户使用和开发手册。手册描述 Jetson Nano 标准 LIMO 的 ROS 1 驱动与启动文件。WSL 仿真采用 ROS 2 Jazzy。用户初步判断实车运行 Ubuntu 17.04，实际 ROS 发行版和驱动版本待车上核实。
+以下页码对应用户提供的 106 页 LIMO 产品用户使用和开发手册。手册描述 Jetson Nano 标准 LIMO 的 ROS 1 驱动与启动文件。WSL 仿真采用 ROS 2 Jazzy。实车清单确认 Ubuntu 18.04.6 aarch64 和 ROS 1 Melodic，已安装 GMapping、move_base 和 robot_pose_ekf。底盘、雷达及相机在线话题待采集。
 
 | PDF 页 | 核对内容 | 对本项目的影响 |
 |---|---|---|
