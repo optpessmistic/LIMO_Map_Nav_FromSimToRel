@@ -1,54 +1,83 @@
-# LIMO 实机环境检查与接入
+# LIMO 实车部署 · ROS 1 Melodic
 
-用户反馈车载系统可能为 Ubuntu 17.04。ROS 1 Lunar 曾支持这个系统，实际安装的 ROS 和驱动要从车上读取。开发机的 Ubuntu 24.04、ROS 2 Jazzy 和 Gazebo Harmonic 用于仿真。[ROS 官方支持平台](https://github.com/ros-infrastructure/rep/blob/master/rep-0003.rst#lunar-loggerhead-may-2017---may-2019)
+## 实车上已确认的环境
 
-## 先在小车上确认环境
+| 项目 | 车上采集结果 |
+|---|---|
+| 系统与架构 | Ubuntu 18.04.6 LTS，aarch64 |
+| ROS 与 Python | `/opt/ros/melodic`，ROS 1。系统 Python 2.7.17，Python 3.6.9 也已安装 |
+| ROS 软件包 | GMapping 1.4.1、OpenSLAM GMapping 0.2.1、move_base 1.16.7、robot_pose_ekf 1.14.5 |
+| 设备与话题 | USB 清单里有 `2bc5:060e`、`2bc5:050e` 和串口桥。此次采集跳过了 ROS graph，具体相机型号、配准深度、雷达话题、TF 发布者和底盘机械模式仍待现场核对 |
 
-进入小车平时运行 ROS 的终端，在仓库根目录执行下面的命令。也可以只把脚本复制到车上，用 `sh collect_limo_ros1_inventory.sh` 执行。脚本只需要系统 shell 和常见 Linux 命令，输出到终端。
+实机包使用 catkin、`rospy` 和 Python 2.7。WSL 仿真继续使用 ROS 2 Jazzy、SLAM Toolbox 和 Nav2。
 
-```sh
-sh tools/collect_limo_ros1_inventory.sh
-```
+## 第一步，在车上读取现有驱动
 
-先看 `[System]` 下的系统和架构，以及 `[ROS environment]` 中的 `ROS_DISTRO`、`ROS_VERSION` 和 `/opt/ros` 目录。如果环境变量为空，可能是当前终端还没加载车上的 ROS 环境。按车子原有流程加载对应的环境后，可执行 `rosversion -d` 复核。脚本也列出 USB 设备和部分已安装的 Debian 包；出厂镜像通过源码安装的驱动可能只在 catkin 工作空间里。
+按车子原有方式启动底盘、雷达和相机，保留该终端。在加载相同 ROS 环境的新终端，从本仓库根目录运行以下命令。检查工具只读取已经运行的节点、话题和软件包。
 
-如果车上已经启动了 ROS 1 master 和原有驱动，再运行下面一条。它通过 `rosnode list` 和 `rostopic list -v` 列出节点、话题、类型和发布者数量。master 不可达时会报告失败，前面的本机清单仍可查看。
-
-```sh
+```bash
 sh tools/collect_limo_ros1_inventory.sh --ros-graph
 ```
 
-第一次联调需要四类信息：系统及 ROS 发行版、底盘机械模式、激光与里程计话题、相机型号及 RGB/深度/CameraInfo 话题。话题名称有命名空间时，以车上输出为准。可在已加载出厂环境的终端运行 `rospack find limo_bringup` 定位源码安装的松灵启动包。
+如需确认默认话题确实有消息，运行 `sh tools/collect_limo_ros1_inventory.sh --topic-samples`。脚本先检查 master，再分别等待最多 8 秒接收 `/scan`、`/odom` 和 `/tf` 的两条消息。任何一项未收齐都会返回非零；如果驱动使用其他话题名，按上一步列出的名称检查。收到两条 TF 消息仍需核对具体坐标系和时间戳。
 
-## 确认 ROS 1 后，先接通在线建图
+记录一个有发布者的 `sensor_msgs/LaserScan`、一个 `nav_msgs/Odometry`、底盘实际订阅的 `geometry_msgs/Twist`。再看彩色图、与彩色图对齐的深度图和对应的 `sensor_msgs/CameraInfo`。USB ID 不能确定图像话题或深度是否已经配准。检查 `rosrun tf tf_echo odom base_link`，确认只有一个节点提供这段变换。项目使用 `map → odom → base_link`，传感器的真实 frame 应通过 TF 连接到车身。
 
-仓库提供独立 catkin 包 `ros1/limo_maze_ros1`，供已经启动底盘和雷达的四轮差速 LIMO 使用。先单独加载车上已有的 ROS 1 和松灵工作空间。下面的命令从本仓库根目录执行，创建一个单独的 catkin 工作空间；首次建立符号链接即可。
+## 第二步，构建并试跑静止建图
+
+车上如已有正在使用的松灵 catkin 环境，先按平时方式加载它。在新 shell 中可先执行 `source /opt/ros/melodic/setup.bash`，再加载已有车载工作空间。第一次从项目仓库根目录运行：
 
 ```bash
 repo_dir="$PWD"
 mkdir -p ~/limo_maze_ros1_ws/src
 ln -s "$repo_dir/ros1/limo_maze_ros1" ~/limo_maze_ros1_ws/src/limo_maze_ros1
 cd ~/limo_maze_ros1_ws
-catkin_make
+catkin_make -DPYTHON_EXECUTABLE=/usr/bin/python2.7
 source devel/setup.bash
-roslaunch limo_maze_ros1 online_mapping.launch
+roslaunch limo_maze_ros1 melodic_maze.launch
 ```
 
-默认只启动 GMapping。它使用激光和里程计 TF，发布 `/map` 和 `map → odom`。默认激光话题为 `/scan`，车上的话题名不同时用 `scan_topic:=实际话题名` 指定。底盘及雷达侧需已经提供扫描、`base_link → 激光帧` 和唯一的 `odom → base_link`。可用 `rosrun tf tf_echo odom base_link` 检查该变换，用 `rostopic info /tf` 配合车上的 launch 核对发布者。若出厂底盘关闭了里程计 TF、且尚无其他发布者，可在 `/odom` 与 `/imu` 均可用时选择 `start_odom_ekf:=true`，由 EKF 提供这段 TF。[松灵 GMapping 配置](https://github.com/agilexrobotics/limo_ros/blob/master/limo_bringup/launch/limo_gmapping.launch)
+以前已经建立符号链接的工作空间可直接重新构建。默认只启动 GMapping 和目标标注服务。打开 RViz，Fixed Frame 选 `map`，添加 Map（`/map`）、LaserScan（实测话题）和 MarkerArray（`/limo_maze/target_markers`）。按车上已有的遥控流程低速移动，可在新终端手动保存当前地图和标注：
 
-单独建图时可在 RViz 把 Fixed Frame 设为 `map` 并显示 `/map` 和激光，按车上已有遥控流程低速移动，观察走廊与墙面是否随着运动正确成图。需要保存此次手动建图结果时，在已加载环境的新终端执行 `rosrun map_server map_saver -f ~/limo_trial_01`；每次试验换用新文件名前缀。
+```bash
+source ~/limo_maze_ros1_ws/devel/setup.bash
+rosservice call /limo_maze/save_annotated_map "{}"
+```
 
-确认建图和里程计工作后，结束上一次项目 launch，再以 `enable_navigation:=true` 启动同一入口，可按需加上此前选定的 EKF 参数。此模式增加接收地图坐标目标的 `move_base`，等待上层发送目标。默认使用松灵差速配置，需按实际底盘确认 footprint、速度、雷达话题和 TF。项目启动包与出厂的建图、AMCL 或整套导航 launch 应择一管理各个节点，避免重复发布定位 TF。[上游配置核查](upstream-audit.md)
+如果车上没有发布 `odom → base_link`，且里程计和 IMU 均有数据，可给项目 launch 加 `start_odom_ekf:=true` 让 EKF 提供它。已有其他节点提供此 TF 时使用默认值。GMapping 单独发布 `map → odom`，项目入口应在出厂独立建图或 AMCL 节点退出后启动。若实际话题不同，用 `scan_topic:=...`、`odom_topic:=...`、`imu_topic:=...`、`cmd_vel_topic:=...` 覆盖。
 
-### 自主任务的移植范围
+## 第三步，验证相机再启用自主探索
 
-| 功能 | 当前实现 | ROS 1 实车下一步 |
-|---|---|---|
-| 建图与单目标导航 | 已提供 GMapping 和可选 move_base 的启动入口 | 验证里程计、激光、TF；在实际迷宫检查建图、目标到达和取消 |
-| 全图探索与停车 | ROS 2 任务管理器通过 Nav2 的 `NavigateToPose` 选择与执行前沿目标 | 移植任务状态机的 ROS 接口，使用 `actionlib` 和 `move_base_msgs/MoveBaseAction` 发目标、接收结果并确认取消和停车 |
-| 目标识别与地图标注 | ROS 2 仿真从 RGB-D 定位红色替身，多帧确认后导出地图和目标坐标 | 对接实际相机、内参、对齐深度和时间戳，在图像采集时刻将目标从相机坐标变换到 `map`，核验实物标注误差 |
+正式物品还未确定，先用红色替身。检测器接受同分辨率、同一 RGB 光学 frame 的已校正彩色图（rgb8/bgr8）、已配准深度图（16UC1 毫米或 32FC1 米）和带时间戳的 RGB CameraInfo。检查光学 frame 到 `map` 的 TF；配准和内参来自车上的相机驱动。以下交互从车上录入真实话题名，无需猜测型号。先结束上一次项目 launch，保留底盘和传感器驱动。
 
-前沿选择、重复目标合并、图像时间戳和地图坐标的约定都可沿用。现有 Python 任务包依赖 `rclpy`，部分算法代码使用 Python 3.10 类型语法，移植时要根据车上 Python 版本选择运行环境。当前 ROS 1 入口尚待真车验证，完整的自主建图标注任务目前在 ROS 2 仿真端实现。
+```bash
+source ~/limo_maze_ros1_ws/devel/setup.bash
+read -rp '已校正的 RGB 话题: ' RGB
+read -rp '已对齐到 RGB 的深度话题: ' DEPTH
+read -rp 'RGB CameraInfo 话题: ' INFO
+camera_args=(red_detector:=true rgb_topic:="$RGB" aligned_depth_topic:="$DEPTH" camera_info_topic:="$INFO")
+roslaunch limo_maze_ros1 melodic_maze.launch "${camera_args[@]}"
+```
+
+把红色替身放到车前，在另一个同环境终端运行 `rostopic hz /limo_maze/processed_frame` 查看有效图像是否持续处理，运行 `rostopic echo -n 1 /limo_maze/target_observation` 查看相机坐标。默认同一目标在 3 秒内获得至少 3 个不同采集时刻的观测，经 TF 转为地图坐标后在 0.25 m 内合并。确认 RViz 标记的位置、前后和左右方向与现场一致。
+
+确认机械模式为四轮差速、里程计与雷达正常、导航输出接到底盘且遥控已释放后，结束上一次项目 launch，在刚才定义了 `camera_args` 的同一终端执行：
+
+```bash
+roslaunch limo_maze_ros1 melodic_maze.launch autonomous:=true "${camera_args[@]}"
+```
+
+项目自带四轮差速初始参数，默认线速度上限为 0.15 m/s；首次上车仍需核对实际车身轮廓、走廊净空和速度。自带参数使用 move_base 的 Navfn 全局规划和 TrajectoryPlannerROS 局部规划，不依赖松灵仓库的目录结构。旧入口 `online_mapping.launch enable_navigation:=true` 仍可独立启动厂商配置供单点导航。只做几何探索时可省略 `camera_args`。以后替换检测器时，向 `/limo_maze/target_observation` 发布带采集时间、源 frame 和米制 XYZ 的 `geometry_msgs/PointStamped`。外部检测器若也在每个有效帧后发布 `/limo_maze/processed_frame`（`std_msgs/Header`），可设置 `require_perception:=true`。
+
+### 小车何时停车，结果存在哪里
+
+任务只通过 move_base Action 发目标。它从与车体相连的已知自由格选择靠近未知边界、具备车体净空的目标。默认至少 1 平方米的自由区域，连续 3 个新地图时间戳均无待探边界，才进入完成检查。有边界但找不到安全候选、传感器中断、导航丢失或超时均会写明中止原因。启用红色检测时，任务同时监测有效图像心跳。完成时通过新里程计样本确认停车，然后请求标注服务保存。
+
+默认输出在 `~/limo_runs/ros1/`，可用 `output_dir:=...` 修改。任务报告名为 `mission-*.json`。报告内的 `bundle_directory` 指向本次 `map.pgm`、`map.yaml`、`targets.json` 和可直接打开的 `annotated.svg`。`targets.json` 的坐标系为 `map`，单位米。地图闭合和已确认目标的记录只说明已观测的区域和物品，完整视觉覆盖与正式物品精度仍需单独验证。重新开始 SLAM 会话时一起重启项目 launch，以隔离目标坐标。
+
+### 验证范围
+
+开发侧在 Ubuntu 18.04 的 amd64 容器中使用 ROS 1 Melodic、Python 2.7.17 构建。完整入口测试用合成激光、里程计、TF 和 RGB-D 驱动真实的 GMapping 1.4.1 和 move_base 1.16.7，验证封闭单室建图、红色目标投影、停车与导出。单室从原地可观测，无需发送探索目标。另用真实 ROS actionlib 和模拟导航服务器验证前沿目标派发、相机心跳中断取消及停车。真实 aarch64 小车的传感器配准、运动、迷宫覆盖和标注误差待测。
 
 ## 使用 Python 采集通用清单
 
@@ -99,3 +128,9 @@ python3 -m unittest discover -s tests -p test_limo_inventory.py -v
 ```
 
 测试覆盖默认不访问 graph、环境变量白名单、命令缺失与超时、总预算、CLI 安全参数验证、输出拒绝覆盖、USB/包解析及 WSL 标识。WSL 上试跑只能证明开发机可运行工具，不能回答实车型号；需将脚本放到实际小车执行，再结合清单和设备标签确认 ROS/相机/雷达，之后才选择相应 bringup 与检测方案。
+
+## 四轮差速小迷宫实测
+
+车上开启雷达、底盘、彩色与原生深度图后，启动外部 YOLO 桥向 `/coke_can/detections` 发布带原始 RGB 帧时间戳的检测结果。运行 `roslaunch limo_maze_ros1 melodic_maze.launch can_detector:=true` 可在静止时验证深度投影和地图标注。实车的 YOLO 服务运行在 Mac 上，车载 ROS 负责深度配准、坐标变换、建图和导航。
+
+在同一场地启动导航时，使用 `autonomous:=true small_maze:=true can_detector:=true`。这组参数采用 0.21 m 规划净空、0.12 m/s 前进速度上限、150 s 单目标时限和 1500 s 任务时限。实测中前沿探索在起点附近重复选点，随后通过 move_base 补设通道和末端观测点。停车后调用 `rosservice call /limo_maze/save_annotated_map` 可保存栅格地图、目标坐标和标注图。该次试验以 122 次关联观测确认一个罐子，仍有 6 个空闲格与未知区相邻。

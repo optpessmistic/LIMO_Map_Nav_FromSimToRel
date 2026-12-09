@@ -1,6 +1,6 @@
 # LIMO 未知迷宫：自主探索、目标感知与返航调研
 
-本次上游调研始于 2026-10-28，当时也研究了返航任务。当前简单和复杂迷宫均以自主建图、标注数量和位置未知的目标、完成观察后停车为默认流程，返航可选。开发机为 WSL Ubuntu 24.04，采用 ROS 2 Jazzy 与 Gazebo Harmonic。用户初步判断实车运行 Ubuntu 17.04，实际 ROS 发行版、相机型号与正式目标待核实。见[实车环境采集](hardware-inventory.md)和[仿真验证记录](validation.md)。
+本次上游调研始于 2026-10-28，当时也研究了返航任务。当前简单和复杂迷宫均以自主建图、标注数量和位置未知的目标、完成观察后停车为默认流程，返航可选。开发机为 WSL Ubuntu 24.04，采用 ROS 2 Jazzy 与 Gazebo Harmonic。车上已确认 Ubuntu 18.04.6 aarch64 和 ROS 1 Melodic。实际相机话题、型号与正式目标待核实。见[实车环境采集](hardware-inventory.md)和[仿真验证记录](validation.md)。
 
 ## 结论与推荐组合
 
@@ -8,7 +8,7 @@
 
 开发机当前选择 **Jazzy + Harmonic LIMO 模型 + SLAM Toolbox + Nav2 + 项目任务管理器**。现有 `m-explore-ros2` 的单车 explore_lite 是重要复用和对照候选；本项目首版使用一个受同一任务节点管理的前沿候选选择器，避免探索和返航客户端争夺控制权。目标尚未定义，先以红色 RGB-D 仿真替身验证观测接口，再按实际目标选择 AprilTag 或学习式检测。
 
-若实车确认使用 ROS 1，可复用松灵底盘驱动、GMapping 和 `move_base`，任务节点需适配 ROS 1 的话题和导航动作。ROS 1 `explore_lite` 和 AprilTag 包是候选组件，识别方式取决于实际目标与相机。见[在线建图与导航的上游核查](upstream-audit.md)。
+实车的 Melodic 入口复用车上的底盘和传感器驱动，由 GMapping 建图，任务节点使用 actionlib 给 `move_base` 发送前沿目标。红色 RGB-D 替身与地图标注节点之间使用带时间戳的三维观测接口，正式目标确定后可替换检测器。[实机接入和运行步骤](hardware-inventory.md)
 
 建议的任务层流程为：
 

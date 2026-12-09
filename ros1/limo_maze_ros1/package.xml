@@ -2,16 +2,32 @@
 <package format="2">
   <name>limo_maze_ros1</name>
   <version>0.1.0</version>
-  <description>Online mapping and optional differential-drive navigation on a ROS 1 LIMO.</description>
+  <description>Online maze exploration and RGB-D target mapping for a differential-drive LIMO on Melodic.</description>
   <maintainer email="maintainers@example.invalid">LIMO project contributors</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>catkin</buildtool_depend>
   <exec_depend>roslaunch</exec_depend>
   <exec_depend>gmapping</exec_depend>
   <exec_depend>robot_pose_ekf</exec_depend>
-  <exec_depend>limo_bringup</exec_depend>
+  <!-- The optional vendor navigation profile reads files from the vehicle's limo_bringup overlay. -->
   <exec_depend>move_base</exec_depend>
   <exec_depend>costmap_2d</exec_depend>
   <exec_depend>base_local_planner</exec_depend>
   <exec_depend>global_planner</exec_depend>
+  <exec_depend>navfn</exec_depend>
+  <exec_depend>rospy</exec_depend>
+  <exec_depend>actionlib</exec_depend>
+  <exec_depend>actionlib_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>move_base_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>tf</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+  <exec_depend>message_filters</exec_depend>
+  <exec_depend>python-numpy</exec_depend>
+  <exec_depend>python-opencv</exec_depend>
 </package>

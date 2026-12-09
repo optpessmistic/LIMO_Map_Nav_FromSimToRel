@@ -1,0 +1,60 @@
+<launch>
+  <arg name="small_maze" default="false"/>
+  <!-- Vehicle drivers are supplied by the car. Mapping and annotation run at rest. -->
+  <arg name="autonomous" default="false"/>
+  <arg name="robot_radius_m" default="$(eval 0.21 if arg('small_maze') else 0.224)"/>
+  <arg name="red_detector" default="false"/>
+  <arg name="can_detector" default="false"/>
+  <arg name="require_perception" default="$(eval arg('red_detector') or arg('can_detector'))"/>
+  <arg name="output_dir" default="$(env HOME)/limo_runs/ros1"/>
+  <arg name="scan_topic" default="/scan"/>
+  <arg name="odom_topic" default="/odom"/>
+  <arg name="imu_topic" default="/imu"/>
+  <arg name="cmd_vel_topic" default="/cmd_vel"/>
+  <arg name="start_odom_ekf" default="false"/>
+  <arg name="use_vendor_navigation" default="false"/>
+  <arg name="rgb_topic" default=""/>
+  <arg name="aligned_depth_topic" default=""/>
+  <arg name="camera_info_topic" default=""/>
+  <arg name="observation_topic" default="/limo_maze/target_observation"/>
+  <arg name="target_class" default="$(eval 'coke_can' if arg('can_detector') else ('red_surrogate' if arg('red_detector') else 'target'))"/>
+  <arg name="processed_frame_topic" default="/limo_maze/processed_frame"/>
+
+  <include file="$(find limo_maze_ros1)/launch/online_mapping.launch">
+    <arg name="small_maze" value="$(arg small_maze)"/>
+    <arg name="scan_topic" value="$(arg scan_topic)"/>
+    <arg name="odom_topic" value="$(arg odom_topic)"/>
+    <arg name="imu_topic" value="$(arg imu_topic)"/>
+    <arg name="cmd_vel_topic" value="$(arg cmd_vel_topic)"/>
+    <arg name="start_odom_ekf" value="$(arg start_odom_ekf)"/>
+    <arg name="enable_navigation" value="$(arg autonomous)"/>
+    <arg name="use_vendor_navigation" value="$(arg use_vendor_navigation)"/>
+  </include>
+  <node pkg="limo_maze_ros1" type="annotate_map.py" name="limo_maze_annotations" output="screen" required="true">
+    <param name="observation_topic" value="$(arg observation_topic)"/>
+    <param name="target_class" value="$(arg target_class)" type="str"/>
+    <param name="output_dir" value="$(arg output_dir)"/>
+  </node>
+  <node if="$(eval arg('red_detector') and not arg('can_detector'))" pkg="limo_maze_ros1" type="red_rgbd_detector.py" name="limo_maze_red_detector" output="screen" required="true">
+    <param name="rgb_topic" value="$(arg rgb_topic)" type="str"/>
+    <param name="aligned_depth_topic" value="$(arg aligned_depth_topic)" type="str"/>
+    <param name="camera_info_topic" value="$(arg camera_info_topic)" type="str"/>
+    <param name="observation_topic" value="$(arg observation_topic)"/>
+    <param name="processed_frame_topic" value="$(arg processed_frame_topic)"/>
+  </node>
+  <node if="$(arg can_detector)" pkg="limo_maze_ros1" type="can_mapper.py" name="can_mapper" required="true" output="screen">
+    <remap from="~observation" to="$(arg observation_topic)"/>
+    <remap from="~processed_frame" to="$(arg processed_frame_topic)"/>
+  </node>
+  <node if="$(arg autonomous)" pkg="limo_maze_ros1" type="explore_maze.py" name="limo_maze_explorer" output="screen">
+    <param name="autonomous" value="true"/>
+    <param if="$(arg small_maze)" name="goal_timeout_s" value="150.0"/>
+    <param if="$(arg small_maze)" name="mission_timeout_s" value="1500.0"/>
+    <param name="robot_radius_m" type="double" value="$(arg robot_radius_m)"/>
+    <param name="scan_topic" value="$(arg scan_topic)"/>
+    <param name="odom_topic" value="$(arg odom_topic)"/>
+    <param name="output_dir" value="$(arg output_dir)"/>
+    <param name="require_perception" value="$(arg require_perception)"/>
+    <param name="processed_frame_topic" value="$(arg processed_frame_topic)"/>
+  </node>
+</launch>

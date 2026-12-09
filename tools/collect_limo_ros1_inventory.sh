@@ -2,13 +2,15 @@
 # Run on the car in its normal shell. Report only to stdout.
 
 usage() {
-    printf '%s\n' "Usage: sh $0 [--ros-graph]" \
-        "  --ros-graph  Query node names and topic types from the running ROS 1 master."
+    printf '%s\n' "Usage: sh $0 [--ros-graph | --topic-samples]" \
+        "  --ros-graph  Query node names and topic types from the running ROS 1 master." \
+        "  --topic-samples  Also wait up to eight seconds per topic for two messages on /scan, /odom and /tf."
 }
 
 case "$#:$1" in
     0:) graph=no ;;
     1:--ros-graph) graph=yes ;;
+    1:--topic-samples) graph=samples ;;
     1:--help|1:-h) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -67,6 +69,21 @@ case "${ROS_VERSION:-}" in
     ''|1) ;;  # Some older ROS 1 setups leave ROS_VERSION unset.
     *) printf '%s\n' 'Skipped: selected shell does not use ROS 1.'; exit 1 ;;
 esac
+if command -v rospack >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+    printf '%s\n' 'Packages visible in the sourced ROS 1 workspace (including overlays):'
+    # Query once, since the first rospack crawl can be slow on the car.
+    if visible_packages=$(timeout -k 1s 8s rospack list-names 2>/dev/null); then
+        for package in limo_base limo_bringup ydlidar_ros astra_camera gmapping robot_pose_ekf move_base move_base_msgs tf navfn global_planner base_local_planner message_filters; do
+            if printf '%s\n' "$visible_packages" | grep -Fxq "$package"; then
+                printf '  %s: available\n' "$package"
+            else
+                printf '  %s: not visible\n' "$package"
+            fi
+        done
+    else
+        printf '%s\n' 'Package lookup unavailable in this shell.'
+    fi
+fi
 for program in timeout rosnode rostopic; do
     if ! command -v "$program" >/dev/null 2>&1; then
         printf 'Graph query unavailable: %s missing from PATH.\n' "$program"
@@ -76,11 +93,27 @@ done
 
 printf '%s\n' 'Nodes:'
 if ! timeout -k 1s 5s rosnode list 2>/dev/null; then
-    printf '%s\n' 'Could not list nodes within five seconds. Check the selected ROS master.'
+    printf '%s\n' 'Node query failed or timed out. Check ROS_MASTER_URI and connectivity. Topic activity is unknown.'
     exit 1
 fi
 printf '%s\n' 'Topics, types and publisher/subscriber counts:'
 if ! timeout -k 1s 5s rostopic list -v 2>/dev/null; then
     printf '%s\n' 'Could not list topics within five seconds. Check the selected ROS master.'
     exit 1
+fi
+
+if [ "$graph" = samples ]; then
+    printf '%s\n' 'Message samples (two deliveries confirm activity during this check):'
+    result=0
+    for topic in /scan /odom /tf; do
+        status=0
+        output=$(timeout -k 1s 8s rostopic echo --noarr -n 2 "$topic" 2>/dev/null) || status=$?
+        count=$(printf '%s\n' "$output" | grep -c '^---$')
+        case "$status:$count" in
+            0:2) printf '  %s: received two messages\n' "$topic" ;;
+            124:*|137:*) printf '  %s: %s/2 messages before timeout\n' "$topic" "$count"; result=1 ;;
+            *) printf '  %s: incomplete query (%s/2 messages, exit %s)\n' "$topic" "$count" "$status"; result=1 ;;
+        esac
+    done
+    exit "$result"
 fi
