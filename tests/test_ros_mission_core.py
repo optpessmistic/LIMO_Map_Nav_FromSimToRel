@@ -12,9 +12,11 @@ import textwrap
 import tempfile
 from types import SimpleNamespace
 import unittest
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src' / 'limo_maze_mission'))
 from limo_maze_mission.core import Coverage, FailureBook, Goal, Grid, Planner, TargetStore
+from limo_maze_mission.artifacts import export_bundle
 
 
 def grid(rows, resolution=.1, origin=(0., 0., 0.)):
@@ -585,7 +587,7 @@ class AdapterCallbackTests(unittest.TestCase):
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in
                    ('tick', 'save_result', 'bounded_observation_enabled', 'observation_snapshot')]
         namespace = {'time': SimpleNamespace(monotonic=lambda: 1000., strftime=lambda _: 'test'),
-                     'Path': Path, 'json': json}
+                     'Path': Path, 'json': json, 'uuid': uuid, 'export_bundle': export_bundle}
         exec(compile(ast.Module(body=methods, type_ignores=[]), str(node_path), 'exec'), namespace)
         # Keep the disposable result under this test's workspace in restricted
         # Windows environments whose system temp directory is not writable.
@@ -593,13 +595,17 @@ class AdapterCallbackTests(unittest.TestCase):
                                          dir=Path(__file__).resolve().parent) as directory:
             node = SimpleNamespace(
                 last_clock=None, home=(1., 2., 0.), canceling=False, phase='exploring',
-                grid=object(), map_received=1000., started=0., mission_timed_out=False,
+                grid=grid(['#'*30]+['#'+'.'*28+'#']*28+['#'*30]),
+                map_received=1000., map_stamp_ns=1_000_000_000_000, started=0., mission_timed_out=False,
                 seconds=lambda: 1000., get_pose=lambda: (1., 2., 0.), publish_status=lambda: None,
-                result_written=False, map_complete=True, visual_complete=True,
+                result_written=False, map_complete=True, visual_complete=True, navigation_recovery=None,
                 failures=SimpleNamespace(entries=[]), targets=SimpleNamespace(confirmed=lambda: [], targets=[]),
-                coordinates_valid=True, map_epoch='test-epoch', prior_filled_cells=0,
-                sources=set(), events=[], get_logger=lambda: SimpleNamespace(info=lambda _: None, error=self.fail),
+                coordinates_valid=True, map_epoch='test-epoch', map_epoch_ready=True, prior_filled_cells=0,
+                detector_received=1000., completion_stop_verified=False, completion_selection=None,
+                sources={'synthetic_detector'}, events=[],
+                get_logger=lambda: SimpleNamespace(info=lambda _: None, error=self.fail),
                 cfg={'mission_timeout_s': 900., 'map_max_age_s': 5., 'target_definition_verified': True,
+                     'return_home': True, 'detector_timeout_s': 5.,
                      'map_frame': 'map', 'initial_clearance_radius_m': 0., 'initial_clearance_margin_m': .05,
                      'initial_clearance_source': '', 'output_dir': directory})
             def start_return(reason):
@@ -614,12 +620,17 @@ class AdapterCallbackTests(unittest.TestCase):
             # Model later complete home checks: geometry/coverage are complete,
             # the return pose is verified, and the detector definition is valid.
             node.phase, node.reason = 'done', 'returned_after_deadline'
+            node.completion_stop_verified = True
             namespace['save_result'](node, True, node.home)
-            result = json.loads((Path(directory) / 'mission_test.json').read_text(encoding='utf-8'))
+            result_path, = Path(directory).glob('mission_test_*.json')
+            result = json.loads(result_path.read_text(encoding='utf-8'))
             self.assertTrue(result['returned_pose_verified'])
             self.assertTrue(result['map_complete'] and result['visual_coverage_complete'])
             self.assertTrue(result['mission_timed_out'])
             self.assertFalse(result['mission_success'])
+            self.assertTrue(result['mapping_annotation_complete'])
+            self.assertEqual(result['artifacts']['status'], 'saved')
+            self.assertFalse(result['task_success'])
             self.assertIn('mission_timeout_incomplete', result['reason'])
 
     def test_late_goal_acceptance_after_cancel_timeout_is_canceled(self):
@@ -763,7 +774,7 @@ class ShutdownTests(unittest.TestCase):
         tree = ast.parse(path.read_text(encoding='utf-8'))
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MissionNode')
         names = ('cancel_to', 'on_goal_response', 'issue_cancel', 'on_cancel_response',
-                 'on_goal_result', 'block', 'bounded_observation_enabled')
+                 'on_goal_result', 'block', 'bounded_observation_enabled', 'begin_navigation_recovery')
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
         cleanup = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'shutdown_mission')
         clock = SimpleNamespace(now=0., steps=0)
@@ -830,7 +841,7 @@ class ShutdownTests(unittest.TestCase):
                         angular=SimpleNamespace(x=0., y=0., z=angular)))))
         namespace['rclpy'] = SimpleNamespace(ok=lambda: True, spin_once=spin_once)
         with tempfile.TemporaryDirectory(prefix='limo-shutdown-', dir=Path(__file__).parent) as directory:
-            node.cfg = {'cancel_timeout_s': 2., 'output_dir': directory}
+            node.cfg = {'cancel_timeout_s': 2., 'output_dir': directory, 'navigation_failure_cooldown_s': 0.}
             evidence = namespace['shutdown_mission'](node, 'operator_sigint')
             audit = json.loads((Path(directory)/'shutdown_test.json').read_text())
             self.assertEqual(audit, evidence)
@@ -1006,6 +1017,8 @@ class RosStartupTests(unittest.TestCase):
                 assert node.cfg['goal_arrival_margin_m'] == .05
                 assert node.planner.goal_arrival_margin_m == .05
                 assert node.cfg['frontier_fallback_standoff_m'] == .8
+                assert node.cfg['navigation_failure_cooldown_s'] == 0.
+                assert node.cfg['navigation_recovery_timeout_s'] == 3.
                 assert node.planner.frontier_fallback_standoff_m == .8
                 rclpy.spin_once(node, timeout_sec=0.6)
                 assert node.phase == 'waiting'
@@ -1033,6 +1046,8 @@ class RosStartupTests(unittest.TestCase):
                 with mission(('initial_clearance_radius_m:=0.3',
                               'frontier_min_translation_m:=0.32',
                               'frontier_fallback_standoff_m:=0.9',
+                              'navigation_failure_cooldown_s:=0.5',
+                              'navigation_recovery_timeout_s:=3.0',
                               'goal_arrival_margin_m:=0.08',
                               'initial_clearance_source:=independently_verified_test_fixture',
                               'output_dir:='+directory)) as node:
@@ -1041,6 +1056,8 @@ class RosStartupTests(unittest.TestCase):
                     assert node.planner.frontier_min_translation_m == .32
                     assert node.get_parameter('frontier_fallback_standoff_m').value == .9
                     assert node.planner.frontier_fallback_standoff_m == .9
+                    assert node.get_parameter('navigation_failure_cooldown_s').value == .5
+                    assert node.get_parameter('navigation_recovery_timeout_s').value == 3.
                     assert node.cfg['goal_arrival_margin_m'] == .08
                     assert node.planner.goal_arrival_margin_m == .08
                     assert node.cfg['initial_clearance_margin_m'] == .05

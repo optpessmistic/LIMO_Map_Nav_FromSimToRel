@@ -6,9 +6,9 @@
 
 LIMO 的底盘驱动、激光建图、定位导航、Gazebo 模型均已有实现，应优先复用。项目主要新增工作是把自主探索、目标识别确认、目标位姿记录、返航和异常恢复接成一个可靠任务流程。没有核实到官方可直接开箱完成“未知迷宫内找特定物品并返回起点”的完整系统。
 
-用户已确认使用 **ROS2**，目标为 **完整探索建图、在地图中标注特殊物品、完成后返航，不拿取物品**；相机和物品定义待核实。因此项目主线采用 **slam_toolbox + Nav2 + frontier 探索 + 物品地图标注 + 任务状态机**。最新确认的开发环境为 **WSL Ubuntu 24.04.4 LTS，初始 ROS_DISTRO 为空，现已安装 Jazzy**，故仿真环境选用 **ROS2 Jazzy + Gazebo Harmonic**，详见文末附录；此前核查的 Humble / Classic 示例仅作为模型及算法配置参考，不能直接当作当前可执行路径。发现物品后应确认并记录标注、继续完成探索；探索完成或满足明确的停止条件后再返航。ROS1 部分保留为上游对照和避免混用手册的参考，不作为当前实施主线。
+开发机使用 WSL Ubuntu 24.04.4 LTS、ROS 2 Jazzy 和 Gazebo Harmonic。仿真以 SLAM Toolbox 建图、Nav2 导航，由任务管理器选择探索前沿并记录目标。当前任务在完整探索可达区域、保存地图和已确认标注后停车，返航可选。Humble / Classic 示例供模型及算法配置参考。
 
-不能仅根据“LIMO”产品名选择软件栈；标准版、Pro、ROS2 版以及不同时期的雷达、相机配置存在差异。ROS2 发行版、Ubuntu 版本及传感器型号仍需读取实车确认。
+2026-12-09 更新：用户反馈车载系统可能为 Ubuntu 17.04。ROS 1 Lunar 曾支持该系统；实际发行版、底盘驱动、雷达及相机均需从车载环境核实。若确认 ROS 1，实车优先复用下述松灵驱动、GMapping 和 move_base。项目的 catkin 启动包和当前验证范围见[实机接入步骤](hardware-inventory.md)。[ROS 官方平台表](https://github.com/ros-infrastructure/rep/blob/master/rep-0003.rst#lunar-loggerhead-may-2017---may-2019)
 
 初版建议采用四轮差速模式，利用原地转向简化迷宫探索。阿克曼模式需要足够的转弯空间和相容的规划控制配置。这是工程建议，实际可行性仍需按走廊宽度、车身 footprint、定位误差和地面条件验证。
 
@@ -60,7 +60,7 @@ map --由 GMapping 发布--> odom --由一个选定的里程计模块发布--> b
 
 若改用底盘直接提供 odom TF，需移除 / 停用该 EKF，并在底盘节点启用 `pub_odom_tf=true`。若在 Gazebo 中已经由驱动插件发布 odom TF，则应先沿用仿真插件作为唯一发布者，并从建图包装 launch 中去掉 EKF；不能在未处理重复 TF 的情况下原样叠加官方 gmapping launch。
 
-**不要将官方 GMapping launch 与官方差速导航 launch 原样叠加。** [limo_navigation_diff.launch](https://github.com/agilexrobotics/limo_ros/blob/master/limo_bringup/launch/limo_navigation_diff.launch) 同样启动名为 `robot_pose_ekf` 的节点，并启动 AMCL 和 move_base。直接叠加会出现重复 / 同名 EKF 节点，且 AMCL 与 SLAM 会争夺定位 TF。应抽取 move_base 与所需 costmap / planner 配置，单独建立项目的在线建图导航 launch。
+官方差速导航同时启动 `robot_pose_ekf`、AMCL 和 move_base。与官方建图 launch 同时启动会出现同名 EKF，且 AMCL 与 SLAM 会同时发布定位 TF。项目的[在线建图入口](../ros1/limo_maze_ros1/launch/online_mapping.launch)单独加载所需节点，可按里程计 TF 来源启用 EKF。[松灵差速导航启动文件](https://github.com/agilexrobotics/limo_ros/blob/4c78efc674cfc154012fe851fbda89c50be5b983/limo_bringup/launch/limo_navigation_diff.launch)
 
 实时 SLAM 阶段：
 

@@ -32,6 +32,7 @@ from .core import Coverage, FailureBook, Goal, Grid, Planner, TargetStore, angle
 from .inspection import EvidenceError, InspectionLedger, InspectionPolicy, validate_record
 from .observation import ObservationQueue, Policy as ObservationPolicy
 from .retention import Consumer as RetentionConsumer, Policy as RetentionPolicy
+from .artifacts import export_bundle
 
 
 def yaw_of(q):
@@ -51,7 +52,7 @@ class MissionNode(Node):
     def __init__(self, **kwargs):
         super().__init__('limo_maze_mission', **kwargs)
         defaults = {
-            'autonomous': False, 'map_topic': '/map', 'map_frame': 'map',
+            'autonomous': False, 'return_home': False, 'map_topic': '/map', 'map_frame': 'map',
             'base_frame': 'base_link', 'odom_frame': 'odom',
             'navigation_action': 'navigate_to_pose', 'observation_topic': '/mission/target_observations',
             # Covers the padded Nav2 rectangle: hypot(.18+.02, .12+.02) < .25.
@@ -64,6 +65,7 @@ class MissionNode(Node):
             'goal_timeout_s': 90.0,
             'mission_timeout_s': 900.0, 'return_timeout_s': 180.0,
             'cancel_timeout_s': 10.0, 'tf_max_age_s': 1.0, 'map_max_age_s': 5.0,
+            'navigation_failure_cooldown_s': 0.0, 'navigation_recovery_timeout_s': 3.0,
             'observation_max_age_s': 1.5, 'detector_timeout_s': 5.0,
             'observation_dwell_s': 3.0, 'startup_wait_s': 60.0,
             'home_position_tolerance_m': .15, 'home_yaw_tolerance_rad': .26,
@@ -85,23 +87,44 @@ class MissionNode(Node):
             'inspection_yaw_tolerance_rad': .26,
             'inspection_required_frames': 3, 'inspection_min_span_s': .2,
             'inspection_odom_topic': '/odom', 'inspection_odom_max_age_s': .3,
+            # Zero inherits the ROS-age limit for backwards-compatible timing.
+            'inspection_odom_wall_max_age_s': 0.0,
             'inspection_linear_stop_m_s': .005, 'inspection_angular_stop_rad_s': .02,
             'post_mapping_observation_mode': 'off',
             'observation_station_spacing_m': 1.0, 'observation_max_stations': 3,
             'observation_headings_per_station': 4, 'observation_max_dispatches': 12,
             'observation_stage_timeout_s': 180.0, 'observation_max_grid_cells': 250000,
+            'observation_relocation_radius_m': 0.0,
             'home_frontier_resume_limit': 1, 'home_frontier_return_reserve_s': 15.0,
         }
         for key, value in defaults.items():
             self.declare_parameter(key, value)
         self.cfg = {key: self.get_parameter(key).value for key in defaults}
+        if type(self.cfg['return_home']) is not bool:
+            raise ValueError('return_home must be bool')
         for key, value in self.cfg.items():
+            if key == 'inspection_odom_wall_max_age_s':
+                if type(value) not in (int, float) or not isfinite(value) or not 0 <= value <= 10:
+                    raise ValueError(key + ' must be finite and between zero and 10 seconds')
+                continue
+            if key == 'navigation_failure_cooldown_s':
+                if type(value) not in (int, float) or not isfinite(value) or value < 0:
+                    raise ValueError(key + ' must be finite and nonnegative (zero disables recovery)')
+                continue
+            if key == 'observation_relocation_radius_m':
+                if type(value) not in (int, float) or not isfinite(value) or value < 0:
+                    raise ValueError(key + ' must be finite and nonnegative (zero disables relocation)')
+                continue
             if key == 'initial_clearance_radius_m':
                 if not isfinite(float(value)) or value < 0:
                     raise ValueError(key + ' must be finite and nonnegative (zero disables the prior)')
                 continue
             if key.endswith(('_s', '_m')) and (not isfinite(float(value)) or value <= 0):
                 raise ValueError(f'{key} must be finite and positive')
+        if (type(self.cfg['navigation_recovery_timeout_s']) not in (int, float) or
+                self.cfg['navigation_recovery_timeout_s'] > 30 or
+                self.cfg['navigation_failure_cooldown_s'] >= self.cfg['navigation_recovery_timeout_s']):
+            raise ValueError('navigation recovery requires 0 <= cooldown < timeout <= 30 seconds')
         if self.cfg['initial_clearance_radius_m'] > 0 and (
                 not self.cfg['initial_clearance_source'].strip() or
                 self.cfg['initial_clearance_radius_m'] <= self.cfg['initial_clearance_margin_m']):
@@ -123,7 +146,8 @@ class MissionNode(Node):
             self.cfg['robot_radius_m'], self.cfg['goal_arrival_margin_m'],
             self.cfg['observation_station_spacing_m'], self.cfg['observation_max_stations'],
             self.cfg['observation_headings_per_station'], self.cfg['observation_max_dispatches'],
-            max_attempts_per_view=1, max_grid_cells=self.cfg['observation_max_grid_cells'])
+            max_attempts_per_view=1, max_grid_cells=self.cfg['observation_max_grid_cells'],
+            relocation_radius_m=self.cfg['observation_relocation_radius_m'])
         self.observation_queue = None
         self.observation_closed = False
         self.observation_close_reason = None
@@ -135,6 +159,12 @@ class MissionNode(Node):
         self.prior_filled_cells = 0
         self.grid = None
         self.map_received = None
+        self.map_stamp_ns = None
+        self.map_valid_receive_count = 0
+        self.map_recent_receive_gaps_s = []
+        self.map_max_receive_gap_s = None
+        self.map_last_callback_duration_s = None
+        self.last_map_freshness_failure = None
         self.map_signature = None
         self.map_epoch = None
         self.map_epoch_ready = False
@@ -170,6 +200,7 @@ class MissionNode(Node):
         self.token = 0
         self.goal_started = None
         self.goal_result = None
+        self.navigation_recovery = None
         self.canceling = False
         self.cancel_response = False
         self.cancel_terminal = False
@@ -184,6 +215,11 @@ class MissionNode(Node):
         self.home_frontier_decisions = []
         self.home_stable_since = None
         self.last_home_pose = None
+        self.completion_started_wall = None
+        self.completion_stable_since = None
+        self.last_completion_pose = None
+        self.completion_stop_verified = False
+        self.completion_selection = None
         self.result_written = False
         self.coordinates_valid = True
         self.map_complete = False
@@ -214,11 +250,12 @@ class MissionNode(Node):
                 yaw_tolerance=self.cfg['inspection_yaw_tolerance_rad'],
                 allowed_source=self.cfg['frame_processing_source']))
             self.create_subscription(String, self.cfg['frame_processing_topic'], self.on_frame_processing, 10)
-            self.create_subscription(Odometry, self.cfg['inspection_odom_topic'],
-                                     self.on_inspection_odom, qos_profile_sensor_data)
             self.inspection_clock_jump = self.get_clock().create_jump_callback(
                 JumpThreshold(min_forward=None, min_backward=Duration(nanoseconds=-1), on_clock_change=True),
                 pre_callback=self.on_inspection_clock_jump)
+        # Final stopping needs fresh wheel evidence even without camera inspection.
+        self.create_subscription(Odometry, self.cfg['inspection_odom_topic'],
+                                 self.on_inspection_odom, qos_profile_sensor_data)
         if self.cfg['require_retained_inspection']:
             retention_qos = QoSProfile(depth=32, reliability=ReliabilityPolicy.RELIABLE)
             self.retention_pub = self.create_publisher(String, self.cfg['frame_retention_request_topic'], retention_qos)
@@ -233,7 +270,7 @@ class MissionNode(Node):
             self.create_subscription(String, self.cfg['frame_retention_result_topic'],
                                      self.on_frame_retention_result, retention_qos)
         # ROS time still timestamps measurements; wall deadlines must run while /clock is paused.
-        timer_options = {'clock': Clock(clock_type=ClockType.STEADY_TIME)} if self.inspection else {}
+        timer_options = {'clock': Clock(clock_type=ClockType.STEADY_TIME)}
         self._mission_timer = self.create_timer(.1 if self.inspection else .5, self.tick, **timer_options)
         self.get_logger().info('Mission loaded; autonomous=' + str(self.cfg['autonomous']))
 
@@ -245,6 +282,7 @@ class MissionNode(Node):
         self.get_logger().info(name + (' ' + json.dumps(fields) if fields else ''))
 
     def on_map(self, msg):
+        callback_started = time.monotonic()
         if msg.header.frame_id != self.cfg['map_frame']:
             self.block('map_frame_mismatch')
             return
@@ -261,7 +299,45 @@ class MissionNode(Node):
             self.block('invalid_map: ' + str(exc))
             return
         self.map_signature = signature
+        stamp = getattr(msg.header, 'stamp', None)
+        self.map_stamp_ns = None if stamp is None else stamp.sec*1_000_000_000 + stamp.nanosec
+        previous_received = getattr(self, 'map_received', None)
         self.map_received = time.monotonic()
+        previous_count = getattr(self, 'map_valid_receive_count', 0)
+        if previous_count and previous_received is not None:
+            gap = self.map_received - previous_received
+            self.map_recent_receive_gaps_s = (
+                list(getattr(self, 'map_recent_receive_gaps_s', [])) + [gap])[-8:]
+            previous_max = getattr(self, 'map_max_receive_gap_s', None)
+            self.map_max_receive_gap_s = gap if previous_max is None else max(previous_max, gap)
+        self.map_valid_receive_count = previous_count + 1
+        self.map_last_callback_duration_s = self.map_received - callback_started
+
+    def record_map_freshness_failure(self, now, check):
+        """Report valid callback timing without changing the wall-age guard."""
+        try:
+            received = getattr(self, 'map_received', None)
+            stamp = getattr(self, 'map_stamp_ns', None)
+            ros_now = self.get_clock().now().nanoseconds
+            evidence = {
+                'check': check, 'phase': getattr(self, 'phase', None),
+                'check_wall': now, 'last_valid_received_wall': received,
+                'valid_receive_wall_age_s': None if received is None else now - received,
+                'max_age_s': self.cfg['map_max_age_s'],
+                'grid_available': getattr(self, 'grid', None) is not None,
+                'ros_now_ns': ros_now, 'header_stamp_ns': stamp,
+                'header_stamp_age_s': None if stamp is None else (ros_now - stamp) / 1e9,
+                'header_stamp_semantics': 'source_stamp_not_publication_heartbeat; not_used_by_wall_age_guard',
+                'valid_receive_count': getattr(self, 'map_valid_receive_count', 0),
+                'recent_valid_receive_gaps_s': list(getattr(self, 'map_recent_receive_gaps_s', []))[-8:],
+                'max_valid_receive_gap_s': getattr(self, 'map_max_receive_gap_s', None),
+                'last_valid_map_callback_duration_s': getattr(self, 'map_last_callback_duration_s', None),
+                'timing_scope': 'valid_callback_completion; excludes_executor_queue_wait; no_publisher_fault_claim',
+            }
+            self.last_map_freshness_failure = evidence
+            self.event('map_freshness_failed', **evidence)
+        except Exception:
+            pass  # Diagnostics must never prevent the original blocking path.
 
     def on_epoch(self, msg):
         epoch = msg.data.strip()
@@ -428,8 +504,11 @@ class MissionNode(Node):
         self.inspection_odom.update(since=None, count=0, first_stamp_ns=None, stationary=False)
         self.inspection_pose_since = None
 
+    def inspection_odom_wall_limit(self):
+        return self.cfg.get('inspection_odom_wall_max_age_s', 0.) or self.cfg['inspection_odom_max_age_s']
+
     def on_inspection_odom(self, msg):
-        if self.phase not in ('settling', 'inspecting', 'home_verification'):
+        if self.phase not in ('settling', 'inspecting', 'home_verification', 'completion_verification'):
             return
         now, now_ns = time.monotonic(), self.get_clock().now().nanoseconds
         state = self.inspection_odom
@@ -441,8 +520,9 @@ class MissionNode(Node):
         fresh = (msg.header.stamp.sec >= 0 and 0 <= msg.header.stamp.nanosec < 1_000_000_000 and
                  0 <= now_ns-stamp <= maximum_age*1e9 and
                  (state['stamp_ns'] is None or stamp > state['stamp_ns']) and
+                 self.inspection_terminal_received is not None and
                  stamp > self.inspection_terminal_received[1])
-        continuous = state['received'] is None or now-state['received'] <= maximum_age
+        continuous = state['received'] is None or 0 <= now-state['received'] <= self.inspection_odom_wall_limit()
         stationary = (msg.header.frame_id == self.cfg['odom_frame'] and
                       msg.child_frame_id in (self.cfg['base_frame'], 'base_footprint') and
                       all(isfinite(v) for v in values) and
@@ -465,7 +545,7 @@ class MissionNode(Node):
         state = self.inspection_odom
         return (state['stationary'] and state['count'] >= 3 and state['since'] is not None and
                 now-state['since'] >= self.cfg['inspection_settle_s'] and
-                now-state['received'] <= self.cfg['inspection_odom_max_age_s'] and
+                0 <= now-state['received'] <= self.inspection_odom_wall_limit() and
                 0 <= self.get_clock().now().nanoseconds-state['stamp_ns'] <=
                 self.cfg['inspection_odom_max_age_s']*1e9 and
                 state['stamp_ns']-state['first_stamp_ns'] >= self.cfg['inspection_min_span_s']*1e9)
@@ -535,7 +615,7 @@ class MissionNode(Node):
         wall_age = None if state['received'] is None else now-state['received']
         ros_age = None if state['stamp_ns'] is None else (now_ns-state['stamp_ns'])/1e9
         fresh = (state.get('sample_fresh', False) and wall_age is not None and ros_age is not None and
-                 0 <= wall_age <= self.cfg['inspection_odom_max_age_s'] and
+                 0 <= wall_age <= self.inspection_odom_wall_limit() and
                  0 <= ros_age <= self.cfg['inspection_odom_max_age_s'])
         distance = hypot(pose[0]-self.goal.x, pose[1]-self.goal.y)
         yaw_error = abs(angle_delta(pose[2], self.goal.yaw))
@@ -559,6 +639,8 @@ class MissionNode(Node):
                 'pose_within_tolerance': pose_matches, 'pose_stable_wall_s': pose_stable,
                 'odom_stamp_ns': state['stamp_ns'], 'odom_wall_age_s': wall_age,
                 'odom_ros_age_s': ros_age, 'odom_fresh': bool(fresh),
+                'odom_wall_max_age_s': self.inspection_odom_wall_limit(),
+                'odom_ros_max_age_s': self.cfg['inspection_odom_max_age_s'],
                 'odom_sample_stationary': state.get('sample_stationary', False),
                 'odom_stationary_count': state['count'], 'stop_confirmed': bool(stopped)}
 
@@ -774,7 +856,7 @@ class MissionNode(Node):
     def dispatch_budget_allows(self, kind):
         # Planning may have crossed a wall deadline since tick's initial check.
         # Run before consuming a Nav token/home send or creating new ownership.
-        if not self.bounded_observation_enabled():
+        if not self.bounded_observation_enabled() and self.cfg['navigation_failure_cooldown_s'] == 0:
             return True
         now = time.monotonic()
         if self.return_budget_expired(now):
@@ -782,9 +864,6 @@ class MissionNode(Node):
         elif kind != 'home' and now-self.started >= self.cfg['mission_timeout_s']:
             self.mission_timed_out = True
             self.start_return('mission_timeout_incomplete')
-        elif (kind != 'home' and self.home_frontier_resume_active and
-                now >= self.return_deadline_wall-self.cfg['home_frontier_return_reserve_s']):
-            self.start_return('home_frontier_return_reserve_reached')
         elif (kind != 'home' and self.observation_queue is not None and not self.observation_closed and
                 now >= self.observation_deadline_wall):
             self.start_return('bounded_observation_wall_timeout')
@@ -792,12 +871,75 @@ class MissionNode(Node):
             return True
         return False
 
+    def begin_navigation_recovery(self, detail):
+        # Only call after rejection or a verified terminal failure. Never relax
+        # action ownership, TF validity, or the existing mission/return clocks.
+        if (self.cfg['navigation_failure_cooldown_s'] == 0 or self.phase in ('done', 'blocked') or
+                self.canceling and self.cancel_next == 'blocked'):
+            return
+        if self.navigation_recovery is not None:
+            return  # Duplicate results cannot restart this failure's wall budget.
+        started = time.monotonic()
+        try:
+            transform = self.tf_buffer.lookup_transform(self.cfg['map_frame'], self.cfg['odom_frame'], Time())
+        except (TransformException, ValueError) as exc:
+            self.block(str(exc))
+            return
+        stamp_ns = transform.header.stamp.sec*1_000_000_000 + transform.header.stamp.nanosec
+        self.navigation_recovery = {
+            'token': self.token, 'detail': detail, 'started_wall': started,
+            'not_before_wall': started+self.cfg['navigation_failure_cooldown_s'],
+            'deadline_wall': started+self.cfg['navigation_recovery_timeout_s'],
+            'failed_map_odom_stamp_ns': stamp_ns, 'latest_map_odom_stamp_ns': stamp_ns}
+        self.event('navigation_recovery_started', **self.navigation_recovery)
+
+    def navigation_recovery_allows_dispatch(self, kind=None):
+        recovery = self.navigation_recovery
+        if recovery is None:
+            return True
+        kind = kind or ('home' if self.phase == 'returning' else 'frontier')
+        if not self.dispatch_budget_allows(kind):
+            return False
+        now = time.monotonic()
+        if now >= recovery['deadline_wall']:
+            self.block('navigation_recovery_timeout')
+            return False
+        try:
+            transform = self.tf_buffer.lookup_transform(self.cfg['map_frame'], self.cfg['odom_frame'], Time())
+        except (TransformException, ValueError) as exc:
+            self.block(str(exc))
+            return False
+        stamp_ns = transform.header.stamp.sec*1_000_000_000 + transform.header.stamp.nanosec
+        recovery['latest_map_odom_stamp_ns'] = stamp_ns
+        # TF lookup / executor scheduling can cross either original or recovery
+        # deadlines. Original mission/return/stage boundaries take precedence.
+        if not self.dispatch_budget_allows(kind):
+            return False
+        now = time.monotonic()
+        if now >= recovery['deadline_wall']:
+            self.block('navigation_recovery_timeout')
+            return False
+        if now < recovery['not_before_wall'] or stamp_ns <= recovery['failed_map_odom_stamp_ns']:
+            return False
+        self.event('navigation_recovery_ready', **recovery, ready_wall=now)
+        if not self.dispatch_budget_allows(kind):
+            return False
+        if time.monotonic() >= recovery['deadline_wall']:
+            self.block('navigation_recovery_timeout')
+            return False
+        self.navigation_recovery = None
+        return True
+
     def send_goal(self, goal):
         if self.goal_handle is not None or self.send_pending or self.canceling:
             raise RuntimeError('Attempt to overlap owned navigation goals')
         if not self.cfg['autonomous']:
             return False
         if not self.dispatch_budget_allows(goal.kind):
+            return False
+        if not self.navigation_recovery_allows_dispatch(goal.kind):
+            return False
+        if self.cfg['navigation_failure_cooldown_s'] > 0 and not self.dispatch_budget_allows(goal.kind):
             return False
         self.token += 1
         token = self.token
@@ -842,6 +984,8 @@ class MissionNode(Node):
             self.goal_result = (False, 'goal_rejected')
             if self.canceling:
                 self.cancel_response = self.cancel_terminal = True
+            if not self.canceling or self.reason in ('goal_timeout', 'observation_navigation_timeout'):
+                self.begin_navigation_recovery('goal_rejected')
             return
         self.goal_handle = handle
         if self.observation_active is not None and self.observation_active['nav_token'] == token:
@@ -873,7 +1017,9 @@ class MissionNode(Node):
                 self.block('navigation_terminal_status_unverified:' + str(result.status))
                 return
             success = result.status == GoalStatus.STATUS_SUCCEEDED
-            detail = str(result.status) + ':' + str(getattr(result.result, 'error_msg', ''))
+            error_msg = getattr(result.result, 'error_msg', None)
+            error_msg = str(error_msg) if error_msg is not None else None
+            detail = str(result.status) + ':' + (error_msg or '')
         except Exception as exc:
             # An exception is not proof of a terminal action; preserve the handle.
             self.block('navigation_result_unavailable:' + str(exc))
@@ -886,7 +1032,18 @@ class MissionNode(Node):
             self.inspection_terminal_received = time.monotonic(), self.get_clock().now().nanoseconds
         if self.canceling:
             self.cancel_terminal = True
-        self.event('goal_terminal', token=token, success=success, detail=detail)
+        # Older action IDLs may omit these fields; diagnostics do not infer a
+        # TF cause from STATUS_ABORTED or alter terminal/stop verification.
+        try:
+            error_code = getattr(result.result, 'error_code', None)
+            error_code = int(error_code) if error_code is not None else None
+        except (TypeError, ValueError, OverflowError):
+            error_code = None
+        self.event('goal_terminal', token=token, success=success, detail=detail,
+                   status=int(result.status), error_code=error_code, error_msg=error_msg)
+        if not success and (result.status != GoalStatus.STATUS_CANCELED or not self.canceling or
+                            self.reason in ('goal_timeout', 'observation_navigation_timeout')):
+            self.begin_navigation_recovery(detail)
 
     def issue_cancel(self, token):
         if self.goal_handle is None:
@@ -909,7 +1066,7 @@ class MissionNode(Node):
     def cancel_to(self, next_phase, reason):
         retention = getattr(self, 'frame_retention', None)
         if retention is not None:
-            if next_phase == 'returning' and not retention.fault:
+            if next_phase in ('returning', 'completion_verification') and not retention.fault:
                 # Closing selection cannot re-authorize Ledger/epoch. Preserve
                 # the existing mission-budget return behavior and its deadline.
                 retention.retire('mission_request_canceled_for_return', time.monotonic())
@@ -920,7 +1077,7 @@ class MissionNode(Node):
             if previous_failure is None or previous_failure['evidence']['request_id'] != self.inspection.request_id:
                 self.record_inspection_failure(reason)
             self.event('inspection_interrupted', reason=reason, evidence=self.inspection_snapshot())
-            if (self.bounded_observation_enabled() and next_phase == 'returning' and
+            if (self.bounded_observation_enabled() and next_phase in ('returning', 'completion_verification') and
                     reason == 'bounded_observation_wall_timeout' and
                     self.goal.kind == 'observation_queue' and
                     self.goal_handle is None and not self.send_pending and not self.canceling and
@@ -978,7 +1135,7 @@ class MissionNode(Node):
             self.home_frontier_resume_active = False
         else:
             self.return_attempts = 0
-        self.cancel_to('returning', reason)
+        self.cancel_to('returning' if self.cfg['return_home'] else 'completion_verification', reason)
 
     def return_attempt_limit(self):
         # Bounded mode counts all home sends across resumptions, not only errors.
@@ -986,6 +1143,8 @@ class MissionNode(Node):
         return self.cfg['max_goal_attempts'] * multiplier
 
     def return_budget_expired(self, now):
+        if not self.cfg['return_home']:
+            return False
         if self.bounded_observation_enabled():
             return self.return_deadline_wall is not None and now >= self.return_deadline_wall
         return self.return_started is not None and now-self.return_started > self.cfg['return_timeout_s']
@@ -1011,9 +1170,8 @@ class MissionNode(Node):
         elif self.mission_timed_out or now >= self.started+self.cfg['mission_timeout_s']:
             self.mission_timed_out = True
             reason = 'home_frontier_mission_budget_exhausted'
-        elif (self.return_deadline_wall is None or
-                now >= self.return_deadline_wall-self.cfg['home_frontier_return_reserve_s']):
-            reason = 'home_frontier_return_reserve_reached'
+        elif self.return_deadline_wall is None or now >= self.return_deadline_wall:
+            reason = 'home_frontier_return_budget_expired'
         elif self.return_attempts >= self.return_attempt_limit():
             reason = 'home_frontier_return_attempts_exhausted'
         decision = {'wall': now, 'resumed': reason is None, 'reason': reason,
@@ -1027,6 +1185,7 @@ class MissionNode(Node):
             return False
         self.home_frontier_resumes += 1
         self.home_frontier_resume_active = True
+        self.release_return_budget()
         if (self.observation_queue is None and self.observation_started_wall is None and
                 self.observation_deadline_wall is None and not self.observation_attempt_records):
             # An early mapping return closed selection before any stage existed.
@@ -1038,6 +1197,13 @@ class MissionNode(Node):
         self.map_complete = self.visual_complete = False
         return True
 
+    def release_return_budget(self):
+        # A verified home arrival ends this return episode. Keep cumulative send
+        # counts, mission/observation deadlines and failures across resumptions.
+        self.event('return_budget_released', started_wall=self.return_started,
+                   deadline_wall=self.return_deadline_wall, return_attempts=self.return_attempts)
+        self.return_started = self.return_deadline_wall = None
+
     def bounded_observation_enabled(self):
         return self.cfg.get('post_mapping_observation_mode', 'off') == 'bounded_processed_frames'
 
@@ -1047,6 +1213,7 @@ class MissionNode(Node):
                     self.coordinates_valid and self.map_epoch_ready and not self.inspection_clock_invalid and
                     active['epoch'] == self.map_epoch == queue.epoch and
                     active['action_id'] == queue.active_id and active['dispatch_id'] == queue.active_dispatch_id and
+                    queue.active_view is not None and active['goal'] == asdict(queue.active_view.goal) and
                     active['nav_token'] == self.token and active['goal'] == asdict(self.goal))
 
     def finish_observation(self, outcome, reason):
@@ -1111,7 +1278,10 @@ class MissionNode(Node):
                     'resume_active': self.home_frontier_resume_active,
                     'return_started_wall': self.return_started,
                     'return_deadline_wall': self.return_deadline_wall,
-                    'return_reserve_s': self.cfg['home_frontier_return_reserve_s'],
+                    'return_budget_scope': 'per_return_episode',
+                    'return_home_requested': self.cfg['return_home'],
+                    'return_reserve_s': None,
+                    'legacy_return_reserve_parameter_ignored': True,
                     'return_attempts': self.return_attempts, 'return_attempt_limit': self.return_attempt_limit(),
                     'decisions': list(self.home_frontier_decisions)},
                 'visual_coverage_claimed': False, 'validation_scope': 'processed_frame_windows_only'}
@@ -1129,9 +1299,6 @@ class MissionNode(Node):
             self.observation_started_wall = now
             self.observation_deadline_wall = min(now+self.cfg['observation_stage_timeout_s'],
                                                  self.started+self.cfg['mission_timeout_s'])
-            if self.home_frontier_resume_active:
-                self.observation_deadline_wall = min(self.observation_deadline_wall,
-                    self.return_deadline_wall-self.cfg['home_frontier_return_reserve_s'])
             try:
                 # No initial-clearance prior and no simulator/target truth.
                 self.observation_queue = ObservationQueue(self.grid, pose, self.map_epoch, self.observation_policy)
@@ -1145,8 +1312,14 @@ class MissionNode(Node):
         if self.observation_closed:
             self.start_return('observation_stage_already_closed')
             return
+        if not self.navigation_recovery_allows_dispatch('observation_queue'):
+            return  # take_next consumes a queue attempt, even before Nav2 sends.
+        if (self.cfg['navigation_failure_cooldown_s'] > 0 and
+                not self.dispatch_budget_allows('observation_queue')):
+            return
         try:
-            decision = self.observation_queue.take_next(self.grid, pose, self.map_epoch)
+            decision = self.observation_queue.take_next(self.grid, pose, self.map_epoch,
+                map_stamp_ns=getattr(self, 'map_stamp_ns', None))
         except ValueError:
             # A valid SLAM map can expand beyond the fixed work budget after
             # queue creation. Reject it without unwinding the executor, making
@@ -1159,6 +1332,8 @@ class MissionNode(Node):
                 'epoch': view.epoch, 'action_id': view.action_id, 'dispatch_id': decision.dispatch_id,
                 'station_id': view.station_id, 'heading_index': view.heading_index,
                 'goal': asdict(view.goal), 'nav_token': None, 'nav_goal_uuid': None,
+                'planned_goal': asdict(self.observation_queue.views[view.action_id].goal),
+                'selection': decision.validation,
                 'inspection_request_id': None, 'nav_terminal_status': None,
                 'selected_wall': now, 'dispatched_wall': None}
             self.phase = 'observation_navigating'
@@ -1208,6 +1383,12 @@ class MissionNode(Node):
                         self.return_started = now
                     if self.bounded_observation_enabled() and self.return_deadline_wall is None:
                         self.return_deadline_wall = now+self.cfg['return_timeout_s']
+                elif self.phase == 'completion_verification':
+                    self.completion_started_wall = now
+                    self.completion_stable_since = self.last_completion_pose = None
+                    self.completion_stop_verified = False
+                    self.inspection_terminal_received = (now, self.get_clock().now().nanoseconds)
+                    self.reset_inspection_stop()
             elif now-self.cancel_started > self.cfg['cancel_timeout_s']:
                 self.phase, self.reason = 'blocked', 'cancel_timeout_stop_not_confirmed'
                 self.canceling = False
@@ -1228,6 +1409,9 @@ class MissionNode(Node):
             return
         if self.grid is None or self.map_received is None or now-self.map_received > self.cfg['map_max_age_s']:
             if self.home is not None:
+                record_failure = getattr(self, 'record_map_freshness_failure', None)
+                if record_failure is not None:
+                    record_failure(now, 'tick')
                 self.block('map_stale')
             elif now-self.created > self.cfg['startup_wait_s']:
                 self.block('startup_no_map')
@@ -1259,11 +1443,6 @@ class MissionNode(Node):
             self.start_return('mission_timeout_incomplete')
             self.publish_status()
             return
-        if (self.bounded_observation_enabled() and self.home_frontier_resume_active and
-                now >= self.return_deadline_wall-self.cfg['home_frontier_return_reserve_s']):
-            self.start_return('home_frontier_return_reserve_reached')
-            self.publish_status()
-            return
         if (self.bounded_observation_enabled() and self.observation_queue is not None and
                 not self.observation_closed and now >= self.observation_deadline_wall):
             self.start_return('bounded_observation_wall_timeout')
@@ -1286,6 +1465,10 @@ class MissionNode(Node):
                     self.cancel_to('exploring', 'goal_timeout')
             self.publish_status()
             return
+        if self.phase == 'completion_verification':
+            self.verify_completion(now, pose)
+            self.publish_status()
+            return
         if self.goal_result is not None:
             success, detail = self.goal_result
             self.goal_result = None
@@ -1293,8 +1476,8 @@ class MissionNode(Node):
                 if success:
                     self.phase = 'home_verification'
                     self.home_stable_since = None
-                    if getattr(self, 'inspection', None) is not None:
-                        self.reset_inspection_stop()
+                    self.inspection_terminal_received = (now, self.get_clock().now().nanoseconds)
+                    self.reset_inspection_stop()
                 elif self.return_attempts < self.return_attempt_limit():
                     self.event('return_retry', detail=detail)
                 else:
@@ -1311,6 +1494,10 @@ class MissionNode(Node):
                 else:
                     self.failures.fail(self.goal, now, detail)
                     self.phase = 'exploring'
+        if (self.phase in ('exploring', 'returning', 'observation_select') and
+                not self.navigation_recovery_allows_dispatch()):
+            self.publish_status()
+            return
         if self.phase in ('settling', 'inspecting'):
             if not self.update_inspection(now, pose):
                 self.publish_status()
@@ -1346,6 +1533,8 @@ class MissionNode(Node):
             self.visual_complete = (not self.bounded_observation_enabled() and ready and self.selection.uncovered_count == 0)
             if self.bounded_observation_enabled() and self.map_complete:
                 self.begin_observation_stage(now, pose)
+            elif self.map_complete and not self.cfg['return_home']:
+                self.start_return('mapping_complete')
             elif state == 'goal':
                 g = self.selection.goal
                 self.send_goal(Goal(g.x, g.y, g.yaw-self.cfg['camera_heading_offset_rad'], g.kind, g.anchor))
@@ -1369,8 +1558,7 @@ class MissionNode(Node):
             aligned = abs(angle_delta(pose[2], self.home[2])) <= self.cfg['home_yaw_tolerance_rad']
             stable = self.last_home_pose is None or (hypot(pose[0]-self.last_home_pose[0], pose[1]-self.last_home_pose[1]) < .03 and
                                                      abs(angle_delta(pose[2], self.last_home_pose[2])) < .04)
-            if getattr(self, 'inspection', None) is not None:
-                stable = stable and self.inspection_stopped(now)
+            stable = stable and self.inspection_stopped(now)
             self.last_home_pose = pose
             if distance <= self.cfg['home_position_tolerance_m'] and aligned and stable:
                 self.home_stable_since = self.home_stable_since or now
@@ -1396,9 +1584,12 @@ class MissionNode(Node):
                     elif (not self.bounded_observation_enabled() and final.state == 'goal'
                             and now-self.started < self.cfg['mission_timeout_s']):
                         self.event('completion_changed_during_return', selection=asdict(final))
+                        self.release_return_budget()
                         self.phase, self.home_stable_since = 'exploring', None
                     else:
                         self.phase = 'done'
+                        self.completion_stop_verified = True
+                        self.completion_selection = asdict(final)
                         if not self.map_complete or not self.visual_complete:
                             self.reason += ';final_observation_checks_incomplete'
                         self.save_result(True, pose)
@@ -1408,14 +1599,89 @@ class MissionNode(Node):
                 self.block('home_pose_verification_failed')
         self.publish_status()
 
+    def verify_completion(self, now, pose):
+        """Recheck the map after owned navigation terminates and wheels settle.
+
+        This does not command motion or use simulator truth. Finishing without
+        return has its own bounded stop check, never a return navigation budget.
+        """
+        if now-self.completion_started_wall >= self.cfg['cancel_timeout_s']:
+            self.block('completion_stop_verification_timeout')
+            return
+        anchor = self.last_completion_pose
+        stable = (anchor is None or (hypot(pose[0]-anchor[0], pose[1]-anchor[1]) < .03 and
+                                     abs(angle_delta(pose[2], anchor[2])) < .04))
+        if not stable or not self.inspection_stopped(now):
+            self.completion_stable_since = None
+            self.last_completion_pose = None
+            return
+        if self.completion_stable_since is None:
+            self.completion_stable_since, self.last_completion_pose = now, pose
+        if now-self.completion_stable_since < self.cfg['home_stable_s']:
+            return
+        ready = (self.detector_received is not None and
+                 now-self.detector_received <= self.cfg['detector_timeout_s'] and self.coverage.frames > 0)
+        final = self.planner.select(self.planning_grid(), pose, self.coverage, self.failures,
+                                    now, ready, observed_grid=self.grid)
+        now = time.monotonic()
+        if now-self.completion_started_wall >= self.cfg['cancel_timeout_s']:
+            self.block('completion_stop_verification_timeout')
+            return
+        # Planning is synchronous and can consume the freshness window. Do not
+        # certify a stop from samples that were fresh only before it started.
+        if self.map_received is None or now-self.map_received > self.cfg['map_max_age_s']:
+            record_failure = getattr(self, 'record_map_freshness_failure', None)
+            if record_failure is not None:
+                record_failure(now, 'verify_completion_after_planning')
+            self.block('map_stale')
+            return
+        try:
+            current_pose = self.get_pose()
+        except (TransformException, ValueError) as exc:
+            self.block(str(exc))
+            return
+        if (not self.inspection_stopped(now) or
+                hypot(current_pose[0]-pose[0], current_pose[1]-pose[1]) >= .03 or
+                abs(angle_delta(current_pose[2], pose[2])) >= .04):
+            self.completion_stable_since = self.last_completion_pose = None
+            return
+        pose = current_pose
+        self.completion_selection = asdict(final)
+        self.map_complete = (final.frontier_count == 0 and final.unobserved_count == 0 and
+                             final.state != 'unsafe_or_unlocalized' and
+                             not any(f.kind == 'frontier' for f in self.failures.entries))
+        self.visual_complete = (not self.bounded_observation_enabled() and ready and final.uncovered_count == 0)
+        if now-self.started >= self.cfg['mission_timeout_s']:
+            self.mission_timed_out = True
+        if (final.state == 'goal' and final.goal is not None and final.goal.kind == 'frontier'
+                and not self.mission_timed_out):
+            # Keep a closed queue closed. Only a never-started stage may be
+            # selected for the first time after this newly visible frontier.
+            if (self.observation_queue is None and self.observation_started_wall is None and
+                    not self.observation_attempt_records):
+                self.observation_closed, self.observation_close_reason = False, None
+            self.event('completion_changed_before_stop', selection=asdict(final))
+            self.phase = 'exploring'
+            self.completion_stable_since = self.last_completion_pose = None
+            return
+        self.completion_stop_verified = True
+        self.phase = 'done'
+        if not self.map_complete:
+            self.reason += ';final_map_check_incomplete'
+        self.event('mapping_task_stopped', map_complete=self.map_complete, return_home_requested=False)
+        self.save_result(False, pose)
+
     def publish_status(self):
         value = {'phase': self.phase, 'reason': self.reason, 'autonomous': self.cfg['autonomous'],
+                 'return_home_requested': self.cfg['return_home'],
+                 'completion_stop_verified': self.completion_stop_verified,
                  'confirmed_target_count': len(self.targets.confirmed()),
                  'map_complete': self.map_complete, 'visual_coverage_complete': self.visual_complete,
                  'unresolved_failures': len(self.failures.entries),
                  'inspection': self.inspection_snapshot() if getattr(self, 'inspection', None) else None,
                  'last_inspection_failure': getattr(self, 'last_inspection_failure', None),
                  'observation_actions': self.observation_snapshot(),
+                 'navigation_recovery': self.navigation_recovery,
                  'selection': asdict(self.selection) if self.selection else None}
         self.status_pub.publish(String(data=json.dumps(value)))
 
@@ -1427,10 +1693,31 @@ class MissionNode(Node):
         mission_success = (returned and self.map_complete and self.visual_complete and
                            not self.mission_timed_out and not self.failures.entries and
                            self.cfg['target_definition_verified'])
+        detector_fresh = (self.detector_received is not None and
+                          0 <= time.monotonic()-self.detector_received <= self.cfg['detector_timeout_s'] and
+                          bool(self.sources))
+        mapping_annotation_complete = bool(self.phase == 'done' and self.map_complete and
+            self.coordinates_valid and self.map_epoch_ready and detector_fresh and self.completion_stop_verified)
+        observation_actions_complete = (not self.bounded_observation_enabled() or
+            self.observation_queue is not None and
+            self.observation_queue.snapshot()['all_planned_actions_completed'])
+        task_success = bool(mapping_annotation_complete and observation_actions_complete and
+            not self.mission_timed_out and not self.failures.entries and
+            (not self.cfg['return_home'] or returned))
         if self.mission_timed_out and 'mission_timeout_incomplete' not in self.reason:
             self.reason += (';' if self.reason else '') + 'mission_timeout_incomplete'
+        # Additive fields retain v1 for existing bounded recorders/audit tools.
         result = {'schema_version': 1, 'frame_id': self.cfg['map_frame'], 'map_epoch': self.map_epoch,
                   'status': self.phase, 'reason': self.reason, 'mission_success': bool(mission_success),
+                  'objective': 'mapping_and_confirmed_target_annotation',
+                  'return_home_requested': self.cfg['return_home'],
+                  'mapping_annotation_complete': mapping_annotation_complete,
+                  'task_success': task_success,
+                  'completion_stop_verified': self.completion_stop_verified,
+                  'completion_selection': self.completion_selection,
+                  'detector_fresh_at_completion': bool(detector_fresh),
+                  'observation_actions_complete': bool(observation_actions_complete),
+                  'all_targets_found': None,
                   'returned_pose_verified': returned, 'map_complete': self.map_complete,
                   'visual_coverage_complete': self.visual_complete,
                   'mission_timed_out': self.mission_timed_out,
@@ -1438,7 +1725,9 @@ class MissionNode(Node):
                   'coordinates_valid': self.coordinates_valid,
                   'inspection': self.inspection_snapshot() if getattr(self, 'inspection', None) else None,
                   'last_inspection_failure': getattr(self, 'last_inspection_failure', None),
+                  'last_map_freshness_failure': getattr(self, 'last_map_freshness_failure', None),
                   'observation_actions': self.observation_snapshot(),
+                  'navigation_recovery': self.navigation_recovery,
                   'frame_retention': (self.frame_retention.snapshot()
                       if getattr(self, 'frame_retention', None) is not None else None),
                   'initial_clearance_prior': {
@@ -1458,11 +1747,23 @@ class MissionNode(Node):
                   'limitations': ['Map-frame observations are not pose-graph landmarks.',
                                   '2D coverage needs a validated detector and target-height assumption.',
                                   'Navigation success is independently checked against TF at home.',
+                                  'Mapping/annotation completion does not certify detection of every target.',
+                                  'Stop verification uses wheel odometry, not independent physical braking evidence.',
                                   'A red simulation surrogate does not establish real target recognition.']}
         try:
             output = Path(self.cfg['output_dir']).expanduser()
             output.mkdir(parents=True, exist_ok=True)
-            destination = output / ('mission_' + time.strftime('%Y%m%d_%H%M%S') + '.json')
+            stem = 'mission_' + time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:8]
+            destination = output / (stem + '.json')
+            try:
+                result['artifacts'] = export_bundle(output, stem, self.grid, result,
+                                                     map_stamp_ns=self.map_stamp_ns)
+            except (ValueError, OSError) as exc:
+                # Preserve failure evidence even if coordinates are unusable or
+                # map export fails; never turn a partial bundle into success.
+                result['artifacts'] = {'status': 'failed', 'error': str(exc)}
+                result['mapping_annotation_complete'] = result['task_success'] = False
+                self.get_logger().error('Failed to export map/annotations: ' + str(exc))
             destination.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding='utf-8')
             self.result_written = True
             self.get_logger().info('Saved mission evidence: ' + str(destination))

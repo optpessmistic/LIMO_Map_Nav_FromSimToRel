@@ -1,12 +1,34 @@
 # LIMO 未知迷宫多目标搜索
 
-课程项目：使用 ROS2 驱动 LIMO，在现场搭建的未知环境中自主探索和建图，搜索数量与位置均未知的目标，在地图上标注已确认目标，完成后返回起点。无需拿取物品。
+课程项目使用 LIMO 在现场搭建的未知环境中自主探索和建图，搜索数量与位置均未知的物品，在地图上标注已确认目标，完成后停车保存。仿真任务可通过 `return_home:=true` 启用返航，默认关闭。
 
 本仓库用于源代码、配置、实验方案、每周分工及验证记录的版本管理。复用 SLAM Toolbox、Nav2 和已有 LIMO 模型，将新增工作集中在自主任务调度、视觉确认、目标标注和验收。
 
-开发环境按已确认的 WSL Ubuntu 24.04 配置 ROS2 Jazzy 与 Gazebo Harmonic；实车的 ROS2 发行版、相机和目标定义仍待确认。
+**仿真**使用 WSL Ubuntu 24.04、ROS 2 Jazzy、SLAM Toolbox、Nav2 和 Gazebo Harmonic。
 
-最新 run26 使用独立 TF 容差配置，完成 6 个探索目标导航并标注 2 个红色替身，未记录 TF 过期或外推错误；随后图像留存超时阻断，完整探索和返航仍未完成。地图导出、终态静止及进程退出验证通过。详见 [时钟核查与 run25/26 实验](docs/tf-timing-experiment.md)。用户目前没有小车访问条件，继续推进仿真，实车验收暂缓。
+**实车**据报使用 Ubuntu 17.04，ROS 发行版、驱动及相机型号待上车核实。仓库提供独立的 ROS 1 环境采集脚本和 catkin 在线建图启动包，可按需启用差速 `move_base` 导航。实车自主探索、识别与标注任务尚待适配和验证。[实机检查与 ROS 1 接入步骤](docs/hardware-inventory.md)
+
+**2026-11-10：新增更复杂的迷宫场景。** 保持 0.8 米通道，加入回路、岔路和死胡同，提供独立任务/留存预算与[五终端试跑步骤](docs/complex-maze-trial.md)。场景及配置验证与完整自主仿真验收分开记录，机器人不预读场景地图或目标真值。
+
+**2026-11-03：根据新的任务范围，默认改为建图、标注后停车，返航可选。** 本次代码修正没有启动新仿真，也没有重写历史结果。本机的完整启动、查看与停止步骤见[建图标注试跑](docs/manual-mapping-trial.md)。新结果分别报告 `mapping_annotation_complete` 和 `task_success`；历史 `mission_success` 保留严格视觉覆盖、正式目标定义和返航的口径。
+
+此前 run34 已按要求结束并暂停：初始环视及 4 次探索导航通过，标注 1 个红色替身；第四次到点后的观察因朝向超差超时，未完成建图或返航，严格留存审计失败。已关闭当轮所属进程。该次交接与剩余问题保留在[暂停交接](docs/paused-handoff-20261103.md)，其失败结论不因本次修改而改变。
+
+run33 配置使用新 SLAM 安装，在初始环视就绪检查超时，未发出 Spin 目标，独立位姿未检测到运动；尚未进入自主任务。已补上生命周期服务查询的有界重试及逐节点诊断，保持总预检查和运动安全阈值。原日志不足以确认此次具体根因，见[就绪检查诊断](docs/initial-survey-readiness.md)；新地图时钟补丁仍待完整运行验证。
+
+run32 实跑在第二个探索目标因地图接收超过 5 秒墙钟未更新而停止，尚未进入观察点调整；未完成建图或返航。录包显示地图消息中断 2.565 ROS 秒，同期扫描和 TF 持续更新。地图发布线程仍使用系统钟调度，现增加单行稳态调度补丁，保留过期阈值；锁等待、计算和传输尚未排除，不能认定唯一根因。见[原失败档案](experiments/run32/README.md)及[地图时钟诊断](docs/map-publish-clock.md)。
+
+新增可选的[观察点局部调整](docs/bounded-observation.md)，默认关闭：在原站 0.15 m 范围内重新选安全终点，保留原动作、朝向、安全余量和截止。run31 固定地图复算为原 7 个跳过视图找到假想目标，没有新增实际成功；99 项纯测试、3 项既有 ROS 测试通过，新 ROS 用例首次失败、单例复测通过，任务包构建和安装源码核对通过。失败记录、复测条件及边界见[验证档案](experiments/observation-relocation/README.md)。新调整路径尚待 Gazebo 实跑。
+
+新增 [留存深度诊断](docs/depth-visibility.md)：对 run31 的 33 组 RGB-D 和完整 4452 格矩形，在名义地面以上 0.02/0.10/0.18 m 三层完成 440748 次帧—点判定。2584 个自由格中分别有 798/757/743 格没有名义无遮挡支持，图上可见上方走廊的观察缺口。图、支持帧索引及来源指纹保存在 [离线结果](experiments/run31-visibility/README.md)。44 项测试通过；离散视线诊断不等于识别覆盖，原任务失败结论保留。
+
+最新 run31 保持稳态时钟调度 SLAM 的 TF 发布，6 次探索、5 次观察导航和返航共 12 次导航全部成功，未记录 TF 过期拒绝或外推错误。达到当前地图完成判据，标注两个红色替身；独立原生仿真位姿的返航误差约 1.33 cm，33/33 组接受的 RGB-D 通过严格留存审计。观察仍只完成 5/12，另 7 个视图被安全重验跳过，`mission_success=false`。原关闭检查因进程读取不确定而退出 1；后续只读复查确认记录的进程组已空，保留原失败。见 [run31 结果](experiments/run31/run31-outcome-review.md) 和 [TF 时钟与容差实验](docs/tf-timing-experiment.md)。用户目前没有小车访问条件，实车验收暂缓。
+
+独立诊断复现 WSL 系统钟回跳使 SYSTEM Rate 暂停约 1.9–2.4 秒，而 STEADY WallRate 最大间隔约 21.7 ms。SLAM 发布循环的单行补丁已构建，run30 核实实际加载新库；运行期间仍观测到系统钟回跳。本轮结果支持该修复，但不能保证消除所有 TF 延迟，详见 [WSL 时钟与 TF](docs/wsl-clock-tf.md)。
+
+针对 run30 剩余问题，已改为同站连续多朝向观察，并保留退休窗口在原截止前收到的存储回执；旧帧不计入新窗口或恢复观察成功。受影响纯回归、真实 ROS Action/DDS、文件审计与任务包构建通过。run31 执行顺序符合新调度，但跳过项使其不能证明整条路线更快完成；本轮也未出现退休窗口，相关回执分支由独立 DDS 用例验证。详见 [后续验证记录](docs/validation.md)；完整视觉覆盖仍需独立的目标可见性与覆盖证据，不能由有限队列完成替代。
+
+后续 [输入管道对照与改进](docs/writer-pipe-timing.md) 已完成，管道扩容保留原期限并通过测试、构建及 CI。run27 的启动失败完整保留；run28 新增启动计时后在 17.21 秒内就绪，三组接受的 RGB-D 均写入且没有 writer 故障。任务失败使 consumer 失效，整体留存审计仍失败，不能把文件已写入等同于整轮通过。见 [run27](experiments/run27/README.md) 与 [run28 档案](experiments/run28/README.md)。
 
 此前 run22 已通过五次停车观察，15 组实际接受的原始 RGB-D 在关闭后全部通过文件审计，并通过返航位姿检查、标注两个红色替身；地图覆盖和整轮收尾仍未通过，详见 [run22 记录](docs/run22-retention-verification.md)。留存回执超时的历史失败和单次性能对照保留在 [run21 记录](docs/run21-retention-deadline.md)。
 
@@ -29,15 +51,18 @@
 | 实验矩阵与完成标准 | [实验验收](docs/experiment-plan.md) |
 | ROS2 / Gazebo 接入 | [Jazzy 仿真](docs/jazzy-simulation.md) |
 | 打开三维场景、地图和相机窗口 | [Gazebo / RViz 可视化](docs/visualization.md) |
+| 本机试跑建图、目标标注与停车 | [当前试跑步骤与结果说明](docs/manual-mapping-trial.md) |
 | 首次启动等待与传感器就绪 | [冷启动诊断](docs/simulation-startup-diagnosis.md) |
 | 防止重复生成模型与同戳状态冲突 | [单次生成和原生模型检查](docs/single-spawn-diagnosis.md) |
 | ROS2 任务管理 | [任务节点](docs/ros2-mission.md) |
+| TF 等短暂故障后的有限重试等待 | [导航恢复](docs/navigation-recovery.md) |
 | RGB-D 仿真视觉替身 | [感知基线](docs/perception-baseline.md) |
 | 距离、角度、遮挡及相邻目标测试 | [红色替身标定场景](docs/red-surrogate-calibration.md) |
 | 有效空检测、拒收与采样帧证据 | [图像处理证据](docs/frame-processing-evidence.md) |
 | 到达后停稳并等待新处理帧 | [可选自主观察等待](docs/settled-inspection.md) |
 | 固定实际接受的 RGB-D 原帧并离线核对 | [源端原图留存](docs/frame-retention.md) |
 | 有限站位/朝向与到家后前沿复查 | [有界主动观察](docs/bounded-observation.md) |
+| 从原始深度帧检查不同高度的视线缺口 | [离线深度诊断](docs/depth-visibility.md) |
 | 实际验证状态 | [验证报告](docs/validation.md) |
 | 首次真实平移、扩图与目标标注 | [run10 自主实验](docs/first-autonomous-run.md) |
 | 两目标评分、到达裕量与返航停滞 | [run11 自主实验](docs/autonomous-run11.md) |
@@ -94,13 +119,13 @@ source scripts/env.sh
 ros2 launch limo_sim_bringup sim.launch.py world:="$PWD/worlds/smoke_maze.world"
 ```
 
-第二终端启动实时建图和导航：
+第二终端启动实时建图和导航；本机 C/F 两个工作区的完整加载顺序以[当前试跑步骤](docs/manual-mapping-trial.md)为准：
 
-当前系统 SLAM 2.8.5 存在最大边界漏墙问题。先按[边界补丁说明](docs/slam-grid-boundary.md)构建独立 overlay，再在导航终端显式加载；不要把原版运行记为补丁验证。
+当前系统 SLAM 2.8.5 的最大边界漏墙及发布调度已有独立 overlay 修正。本机现用 `outputs/slam-steady-map-ws`，包含边界、TF 稳态调度和地图稳态调度补丁，见[地图发布时钟](docs/map-publish-clock.md)。其他电脑先完成对应构建；不要把原版运行记为补丁验证。
 
 ```bash
 source scripts/env.sh
-source outputs/slam-boundary-ws/install/local_setup.bash
+source outputs/slam-steady-map-ws/install/local_setup.bash
 ros2 launch limo_maze_bringup mapping_navigation.launch.py
 ```
 
@@ -118,7 +143,7 @@ source scripts/env.sh
 
 建图启动文件为每次新会话生成 `/mission/map_epoch`。不要在任务运行中直接调用 SLAM reset/reload；先停止旧任务，再用新会话重启。地图和目标 JSON 必须来自同一会话。若有独立 reset/reload 协调器，它也必须更新此代次，初始发布器并不能自动检测外部静默重置。
 
-## 系统结构
+## ROS 2 仿真系统结构
 
 ```mermaid
 flowchart LR
@@ -133,30 +158,23 @@ flowchart LR
     mission --> records[目标地图标注 任务日志 验收结果]
 ```
 
-任务管理器独占导航目标句柄，负责候选选择、失败重试、取消确认、观察、返航和到达验证。SLAM 和 Nav2 使用现有实现。任务包自带一个小型前沿候选选择器；调研过的 `explore_lite` 可作为后续对照，不能与当前任务节点同时发送导航目标。
+任务管理器独占导航目标句柄，负责候选选择、失败重试、取消确认、观察、停车以及可选返航和到达验证。SLAM 和 Nav2 使用现有实现。任务包自带一个小型前沿候选选择器；调研过的 `explore_lite` 可作为后续对照，不能与当前任务节点同时发送导航目标。
 
-未知目标数意味着结束条件来自探索和有效视觉覆盖，而不是“找够预设数量”。激光覆盖不等于摄像头看过。没有有效视觉覆盖或正式目标定义时，任务结果必须说明感知尚未验证。
+未知目标数意味着不能以“找够预设数量”结束。当前任务在地图探索完成、已发现目标标注保存并停车后报告本次结果；激光覆盖不等于摄像头看过，地图标注完成不证明全部物品已发现。完整视觉覆盖和正式目标定义仍单独记录。
 
 ## 地图与结果
 
 地图保存为原始占据地图，目标以独立 JSON 和 RViz Marker 图层标注，不画进障碍栅格。目标观测携带图像采样时间与相机坐标系，经该时间的 TF 转入地图；重复观测经确认与空间去重后形成目标记录。
 
-任务结束后，在同一 SLAM 会话中保存地图，并把该次任务结果叠加为 SVG：
+任务写入终态 JSON 时，会将同一会话的原始 SLAM 地图和已确认目标保存到旁边的新目录 `mission_<timestamp>_<id>_map/`。其中 `map.pgm` / `map.yaml` 可由 ROS 地图工具加载，`map.json` 保留原始占据值、旋转原点、时间戳和会话代次，`targets.json` 保存目标编号和坐标，`annotated.svg` 可直接在浏览器打开，`manifest.json` 记录文件 SHA256。目标图层不会写入占据栅格；已有目录不覆盖。
 
-```bash
-ros2 run nav2_map_server map_saver_cli -f outputs/map/final --ros-args -p use_sim_time:=true
-/usr/bin/python3 tools/export_annotated_map.py outputs/map/final.yaml \
-  outputs/mission/mission_<timestamp>.json --map-epoch '<该次结果的map_epoch>' \
-  --output outputs/map/annotated.svg
-```
-
-先创建 `outputs/map` 目录；替换示例中的任务文件名与代次。导出工具拒绝会话代次不符、无效坐标和图外标注，不修改原始地图。
+失败任务可以导出明确标为未完成的部分地图；坐标无效、会话不一致、目标超出地图或写入失败时，不生成可用标注包，并在任务 JSON 中保留错误。看见文件或两个红点不等于任务通过，具体字段见[结果说明](docs/manual-mapping-trial.md#查看保存结果)。
 
 离线目标评分使用 `tools/evaluate_targets.py`。它要求显式提供独立标定的 `map → world` 平移、旋转和类别映射，先最大化一对一匹配数量，再最小化总定位误差；输出 TP/FP/FN、precision/recall 和距离误差。零目标时未定义的比率保留为 `null`，目标清单匹配不等于整个任务成功。参见该工具的 `--help`；真值文件只允许评分器读取。
 
 仿真世界及 `.metadata.json` 是物理引擎/离线评估器输入，不能作为探索或识别输入。SDF 可通过 `tools/build_gazebo_world.py` 从 `# . S T` ASCII 生成，支持多个 `T`。环境中的红盒只是待替换的视觉替身。
 
-成功需要分别满足地图验收、目标搜索/标注验收、实际返航验收。无 frontier、导航 Action 成功或零检测都不能单独证明任务全部完成。更完整的判据与失败分类见实验方案。
+当前建图标注任务使用 `mapping_annotation_complete` 和 `task_success`；开启返航时，`task_success` 还要求返航验证通过。`mission_success` 保留历史更严格的全搜索、正式识别和返航标准，不能作为当前任务成功的唯一判据。无 frontier、导航 Action 成功或零检测都不能单独证明全部目标已发现；历史实验的原判定继续保留。
 
 ## 版本与复现
 
