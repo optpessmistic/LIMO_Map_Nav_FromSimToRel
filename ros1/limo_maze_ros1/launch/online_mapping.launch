@@ -1,16 +1,23 @@
 <?xml version="1.0"?>
 <launch>
+  <arg name="small_maze" default="false"/>
   <!-- Start the vehicle drivers separately. Expected frames: map, odom, base_link. -->
   <arg name="scan_topic" default="/scan"/>
+  <arg name="odom_topic" default="/odom"/>
+  <arg name="imu_topic" default="/imu"/>
+  <arg name="cmd_vel_topic" default="/cmd_vel"/>
   <arg name="start_odom_ekf" default="false"/>
   <arg name="enable_navigation" default="false"/>
+  <arg name="use_vendor_navigation" default="true"/>
+  <arg name="initial_map_half_extent" default="5.0"/>
 
   <!-- Enable only when the base publishes /odom and /imu but no odom -> base_link TF. -->
   <node if="$(arg start_odom_ekf)" pkg="robot_pose_ekf" type="robot_pose_ekf" name="robot_pose_ekf">
     <param name="output_frame" value="odom"/>
     <param name="base_footprint_frame" value="base_link"/>
     <param name="vo_used" value="false"/>
-    <remap from="imu_data" to="/imu"/>
+    <remap from="odom" to="$(arg odom_topic)"/>
+    <remap from="imu_data" to="$(arg imu_topic)"/>
   </node>
 
   <node pkg="gmapping" type="slam_gmapping" name="slam_gmapping" output="screen">
@@ -19,18 +26,34 @@
     <param name="odom_frame" value="odom"/>
     <param name="base_frame" value="base_link"/>
     <param name="delta" value="0.05"/>
+    <!-- A small initial grid grows with exploration and fits the onboard computer. -->
+    <param name="xmin" value="$(eval -float(arg('initial_map_half_extent')))"/>
+    <param name="ymin" value="$(eval -float(arg('initial_map_half_extent')))"/>
+    <param name="xmax" value="$(arg initial_map_half_extent)" type="double"/>
+    <param name="ymax" value="$(arg initial_map_half_extent)" type="double"/>
     <param name="temporalUpdate" value="3.0"/>
     <param name="map_update_interval" value="5.0"/>
   </node>
 
   <node if="$(arg enable_navigation)" pkg="move_base" type="move_base" name="move_base" output="screen" clear_params="true">
-    <rosparam file="$(find limo_bringup)/param/diff/costmap_common_params.yaml" ns="global_costmap"/>
-    <rosparam file="$(find limo_bringup)/param/diff/costmap_common_params.yaml" ns="local_costmap"/>
-    <rosparam file="$(find limo_bringup)/param/diff/global_costmap_params.yaml"/>
-    <rosparam file="$(find limo_bringup)/param/diff/local_costmap_params.yaml"/>
-    <rosparam file="$(find limo_bringup)/param/diff/planner.yaml"/>
-    <param name="base_global_planner" value="global_planner/GlobalPlanner"/>
+    <remap from="odom" to="$(arg odom_topic)"/>
+    <remap from="cmd_vel" to="$(arg cmd_vel_topic)"/>
+    <rosparam if="$(arg use_vendor_navigation)" file="$(find limo_bringup)/param/diff/costmap_common_params.yaml" ns="global_costmap"/>
+    <rosparam if="$(arg use_vendor_navigation)" file="$(find limo_bringup)/param/diff/costmap_common_params.yaml" ns="local_costmap"/>
+    <rosparam if="$(arg use_vendor_navigation)" file="$(find limo_bringup)/param/diff/global_costmap_params.yaml"/>
+    <rosparam if="$(arg use_vendor_navigation)" file="$(find limo_bringup)/param/diff/local_costmap_params.yaml"/>
+    <rosparam if="$(arg use_vendor_navigation)" file="$(find limo_bringup)/param/diff/planner.yaml"/>
+    <rosparam unless="$(arg use_vendor_navigation)" file="$(find limo_maze_ros1)/config/costmap.yaml" ns="global_costmap"/>
+    <rosparam unless="$(arg use_vendor_navigation)" file="$(find limo_maze_ros1)/config/costmap.yaml" ns="local_costmap"/>
+    <rosparam unless="$(arg use_vendor_navigation)" file="$(find limo_maze_ros1)/config/melodic_diff.yaml"/>
+    <param if="$(arg use_vendor_navigation)" name="base_global_planner" value="global_planner/GlobalPlanner"/>
+    <param unless="$(arg use_vendor_navigation)" name="base_global_planner" value="navfn/NavfnROS"/>
     <param name="base_local_planner" value="base_local_planner/TrajectoryPlannerROS"/>
+    <param if="$(arg small_maze)" name="TrajectoryPlannerROS/max_vel_x" type="double" value=".12"/>
+    <param if="$(arg small_maze)" name="TrajectoryPlannerROS/min_vel_x" type="double" value=".055"/>
+    <param if="$(arg small_maze)" name="TrajectoryPlannerROS/yaw_goal_tolerance" type="double" value=".60"/>
+    <param if="$(arg small_maze)" name="global_costmap/footprint_padding" type="double" value=".01"/>
+    <param if="$(arg small_maze)" name="local_costmap/footprint_padding" type="double" value=".01"/>
     <param name="planner_frequency" value="1.0"/>
     <param name="controller_frequency" value="5.0"/>
 
@@ -40,6 +63,7 @@
     <param name="global_costmap/static_layer/subscribe_to_updates" value="false"/>
     <param name="global_costmap/track_unknown_space" value="true"/>
     <param name="GlobalPlanner/allow_unknown" value="false"/>
+    <param name="NavfnROS/allow_unknown" value="false"/>
     <param name="global_costmap/obstacle_layer/laser_scan_sensor/topic" value="$(arg scan_topic)"/>
 
     <!-- Use odometry and current obstacles for the rolling local window. -->
